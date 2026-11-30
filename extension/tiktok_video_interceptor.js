@@ -1,11 +1,14 @@
 /**
  * Runs in TikTok's main world before the application starts. It observes API
- * responses and publishes direct video CDN URLs to the isolated content script.
+ * responses and initial hydration state, and publishes direct CDN video/photo
+ * URLs and profile metadata to the isolated content script.
  */
 (function () {
   'use strict';
 
   const published = new Map();
+  const capturedItems = new Map();
+  const profiles = new Map();
   const downloadBlobs = new Set();
 
   function firstUrl(value) {
@@ -20,7 +23,7 @@
     try {
       const url = new URL(raw.replace(/\\u002F/gi, '/').replace(/\\\//g, '/'));
       if (!['http:', 'https:'].includes(url.protocol)) return null;
-      if (/\/@[^/]+\/video\/\d+/.test(url.pathname)) return null;
+      if (/\/@[^/]+\/(?:video|photo)\/\d+/.test(url.pathname)) return null;
       return url.href;
     } catch (_) {
       return null;
@@ -52,30 +55,136 @@
     return urls.sort((a, b) => score(b) - score(a))[0] || null;
   }
 
-  function extractVideos(payload) {
-    const found = [];
+  function bitrateCandidates(video) {
+    const list = [
+      ...(Array.isArray(video?.bitrateInfo) ? video.bitrateInfo : []),
+      ...(Array.isArray(video?.bitRate) ? video.bitRate : []),
+    ];
+    list.sort((a, b) => (Number(b?.Bitrate || b?.bitrate || 0) || 0) - (Number(a?.Bitrate || a?.bitrate || 0) || 0));
+    const out = [];
+    for (const entry of list) {
+      if (entry?.PlayAddr?.UrlList) out.push(entry.PlayAddr.UrlList);
+      if (entry?.playAddr?.UrlList) out.push(entry.playAddr.UrlList);
+      if (entry?.play_addr?.url_list) out.push(entry.play_addr.url_list);
+    }
+    return out;
+  }
+
+  function extractPhotoUrls(item) {
+    const images = item?.imagePost?.images || item?.image_post_info?.images;
+    if (!Array.isArray(images) || images.length === 0) return [];
+    const urls = [];
+    for (const image of images) {
+      const url = directUrl(
+        image?.imageURL?.urlList
+        || image?.imageURL?.url_list
+        || image?.display_image?.url_list
+        || image?.ownerWatermarkImage?.urlList
+        || image?.urlList
+        || image?.url_list
+        || image?.url
+      );
+      if (url && !urls.includes(url)) urls.push(url);
+    }
+    return urls;
+  }
+
+  function currentUsername() {
+    const match = window.location?.pathname?.match(/^\/@([^/]+)/);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  function rememberProfile(user, stats) {
+    if (!user || typeof user !== 'object') return;
+    const username = String(user.uniqueId || user.unique_id || '').trim();
+    if (!username) return;
+    const key = username.toLowerCase();
+    const prev = profiles.get(key) || {};
+    profiles.set(key, {
+      username,
+      display_name: user.nickname || prev.display_name || null,
+      avatar_url: directUrl(user.avatarLarger || user.avatarMedium || user.avatarThumb) || prev.avatar_url || null,
+      bio: user.signature ?? prev.bio ?? null,
+      follower_count: stats?.followerCount ?? stats?.follower_count ?? prev.follower_count ?? null,
+      following_count: stats?.followingCount ?? stats?.following_count ?? prev.following_count ?? null,
+      post_count: stats?.videoCount ?? stats?.video_count ?? prev.post_count ?? null,
+    });
+  }
+
+  function extractMedia(payload) {
+    const foundVideos = [];
+    const foundItems = [];
     const visited = new Set();
 
     function walk(value) {
       if (!value || typeof value !== 'object' || visited.has(value)) return;
       visited.add(value);
 
+      if (value.user && typeof value.user === 'object' && (value.user.uniqueId || value.user.unique_id)) {
+        rememberProfile(value.user, value.stats || value.statsV2);
+      }
+
       const item = value.itemStruct || value;
       const id = String(item.id || item.aweme_id || item.awemeId || '');
-      const video = item.video;
-      if (id && video && typeof video === 'object') {
-        const candidates = [
-          video.playAddr,
-          video.downloadAddr,
-          video.play_addr?.url_list,
-          video.download_addr?.url_list,
-          video.bitRate?.[0]?.playAddr?.UrlList,
-          video.bitrateInfo?.[0]?.PlayAddr?.UrlList,
-        ];
-        const url = bestVideoUrl(candidates);
-        if (url && published.get(id) !== url) {
-          published.set(id, url);
-          found.push({ id, url });
+      if (id && /^\d+$/.test(id)) {
+        const authorObj = typeof item.author === 'object' ? item.author : null;
+        if (authorObj) rememberProfile(authorObj, item.authorStats);
+        const owner = typeof item.author === 'string'
+          ? item.author
+          : String(authorObj?.uniqueId || authorObj?.unique_id || '');
+        const rawTime = Number(item.createTime || item.create_time || 0);
+        const timestamp = rawTime > 0 ? (rawTime < 1e12 ? rawTime * 1000 : rawTime) : null;
+        const caption = item.desc || null;
+
+        const photoUrls = extractPhotoUrls(item);
+        if (photoUrls.length > 0) {
+          const media = photoUrls.map((url, index) => ({
+            id: `img_${index}`,
+            type: 'image',
+            url,
+            thumbnail: url,
+          }));
+          const normalized = {
+            postId: id,
+            owner: owner.toLowerCase(),
+            kind: 'photo',
+            caption,
+            timestamp,
+            media,
+          };
+          capturedItems.set(id, normalized);
+          foundItems.push(normalized);
+        } else if (item.video && typeof item.video === 'object') {
+          const video = item.video;
+          const candidates = [
+            ...bitrateCandidates(video),
+            video.playAddr,
+            video.downloadAddr,
+            video.play_addr?.url_list,
+            video.download_addr?.url_list,
+          ];
+          const url = bestVideoUrl(candidates);
+          if (url) {
+            if (published.get(id) !== url) {
+              published.set(id, url);
+              foundVideos.push({ id, url });
+            }
+            const normalized = {
+              postId: id,
+              owner: owner.toLowerCase(),
+              kind: 'video',
+              caption,
+              timestamp,
+              media: [{
+                id: 'video',
+                type: 'video',
+                url,
+                thumbnail: directUrl(video.cover || video.dynamicCover || video.originCover),
+              }],
+            };
+            capturedItems.set(id, normalized);
+            foundItems.push(normalized);
+          }
         }
       }
 
@@ -83,40 +192,69 @@
     }
 
     walk(payload);
-    return found;
+    return { videos: foundVideos, items: foundItems };
+  }
+
+  function initialState() {
+    try {
+      if (window.SIGI_STATE) extractMedia(window.SIGI_STATE);
+    } catch (_) {}
+    if (typeof document === 'undefined') return;
+    const scripts = document.querySelectorAll
+      ? document.querySelectorAll('script#__UNIVERSAL_DATA_FOR_REHYDRATION__, script#SIGI_STATE')
+      : [];
+    for (const script of scripts) {
+      try {
+        if (script.textContent) extractMedia(JSON.parse(script.textContent));
+      } catch (_) {}
+    }
+  }
+
+  function publishMedia(videosToSend) {
+    const videos = videosToSend || Array.from(published, ([id, url]) => ({ id, url }));
+    if (videos.length > 0) {
+      window.postMessage({
+        source: 'profile-downloader',
+        type: 'tiktok-videos',
+        videos,
+      }, '*');
+    }
+    const owner = currentUsername();
+    const items = owner
+      ? [...capturedItems.values()].filter((item) => !item.owner || item.owner === owner)
+      : [...capturedItems.values()];
+    const profile = owner ? profiles.get(owner) || null : null;
+    if (items.length > 0 || profile) {
+      window.postMessage({
+        source: 'profile-downloader',
+        type: 'tiktok-media',
+        profile,
+        items,
+      }, '*');
+    }
   }
 
   function publishBody(body) {
     if (!body) return;
     try {
       const payload = typeof body === 'string' ? JSON.parse(body) : body;
-      const videos = extractVideos(payload);
-      if (videos.length > 0) {
-        window.postMessage({
-          source: 'profile-downloader',
-          type: 'tiktok-videos',
-          videos,
-        }, '*');
+      const { videos, items } = extractMedia(payload);
+      if (videos.length > 0 || items.length > 0 || profiles.size > 0) {
+        publishMedia(videos);
       }
     } catch (_) {}
   }
 
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.data?.source !== 'profile-downloader') return;
-    if (event.data?.type === 'tiktok-video-request') {
-      const videos = Array.from(published, ([id, url]) => ({ id, url }));
-      if (videos.length > 0) {
-        window.postMessage({
-          source: 'profile-downloader',
-          type: 'tiktok-videos',
-          videos,
-        }, '*');
-      }
+    if (event.data?.type === 'tiktok-video-request' || event.data?.type === 'tiktok-media-request') {
+      initialState();
+      publishMedia();
       return;
     }
 
     if (event.data?.type === 'tiktok-download-request') {
-      downloadVideo(event.data);
+      downloadMedia(event.data);
       return;
     }
 
@@ -125,20 +263,23 @@
     }
   });
 
-  async function downloadVideo(request) {
+  async function downloadMedia(request) {
     try {
       const response = await fetch(request.url, {
         credentials: 'include',
         redirect: 'follow',
-        headers: { accept: 'video/*,*/*;q=0.8' },
+        headers: { accept: 'video/*,image/*,*/*;q=0.8' },
       });
       if (!response.ok) throw new Error(`TikTok returned HTTP ${response.status}`);
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('text/html')) {
-        throw new Error('TikTok returned an HTML page instead of video data');
+        throw new Error('TikTok returned an HTML page instead of media data');
       }
       const blob = await response.blob();
-      if (blob.size === 0 || (!blob.type.startsWith('video/') && blob.size < 100000)) {
+      if (
+        blob.size === 0
+        || (!blob.type.startsWith('video/') && !blob.type.startsWith('image/') && blob.size < 100000)
+      ) {
         throw new Error(`TikTok returned invalid media (${blob.type || 'unknown type'})`);
       }
 
@@ -160,7 +301,7 @@
         type: 'tiktok-download-result',
         requestId: request.requestId,
         success: false,
-        error: err?.message || 'TikTok video fetch failed',
+        error: err?.message || 'TikTok media fetch failed',
       }, '*');
     }
   }

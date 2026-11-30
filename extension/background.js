@@ -401,14 +401,17 @@ function resolveDownloadPath(filename) {
     : `${settings.downloadPath}/${safeFile}`;
 }
 
+function handleDownload(url, filename) {
+  return downloadToPath(url, resolveDownloadPath(filename));
+}
+
 /**
  * Download a media file using the Chrome downloads API.
  * Includes basic retry logic for transient failures.
- * The `filename` parameter may include subdirectories: "user_folder/file.ext"
+ * The `fullPath` parameter is relative to the browser downloads directory.
  */
-async function handleDownload(url, filename, retries = 1) {
+async function downloadToPath(url, fullPath, retries = 1) {
   validateDownloadUrl(url);
-  const fullPath = resolveDownloadPath(filename);
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
@@ -457,6 +460,7 @@ async function enqueueDownloadBatchNow(items, sourceTabId, sourceDocumentId) {
   for (const [index, item] of items.entries()) {
     try {
       validateDownloadUrl(item.url);
+      if (item.resolveBilibili === true) bilibiliVideoParams(item.url);
       const path = paths[index];
       if (seenPaths.has(path) || checker.isDownloaded(path)) {
         skippedIds.push(item.id);
@@ -472,6 +476,7 @@ async function enqueueDownloadBatchNow(items, sourceTabId, sourceDocumentId) {
         path,
         sourceTabId,
         sourceDocumentId,
+        ...(item.resolveBilibili === true && { resolveBilibili: true }),
       });
     } catch (err) {
       errors.push({ id: item.id, error: err.message || 'Invalid download' });
@@ -559,6 +564,48 @@ async function getDownloadQueueStatus() {
   };
 }
 
+function bilibiliVideoParams(postUrl) {
+  const videoId = /^https:\/\/www\.bilibili\.com\/video\/(BV[0-9A-Za-z]{10}|av[0-9]+)$/.exec(postUrl)?.[1];
+  if (!videoId) throw new Error(t('bilibiliVideoUnavailable'));
+  return videoId.startsWith('BV') ? { bvid: videoId } : { aid: videoId.slice(2) };
+}
+
+async function fetchBilibiliData(path, params) {
+  const url = new URL(path, 'https://api.bilibili.com');
+  url.search = new URLSearchParams(params).toString();
+  const response = await fetch(url.href, {
+    credentials: 'include',
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(t('bilibiliVideoUnavailable') + ' (HTTP ' + response.status + ')');
+  const result = await response.json();
+  if (result.code !== 0 || !result.data) {
+    throw new Error(t('bilibiliVideoUnavailable') + (Number.isInteger(result.code) ? ' (' + result.code + ')' : ''));
+  }
+  return result.data;
+}
+
+async function resolveBilibiliVideo(postUrl) {
+  const params = bilibiliVideoParams(postUrl);
+  const video = await fetchBilibiliData('/x/web-interface/view', params);
+  const cid = video.pages?.[0]?.cid ?? video.cid;
+  if (!Number.isSafeInteger(cid) || cid <= 0) throw new Error(t('bilibiliVideoUnavailable'));
+  const stream = await fetchBilibiliData('/x/player/playurl', { ...params, cid, fnval: 1, qn: 16, platform: 'html5' });
+  if (stream.format !== 'mp4' || !Array.isArray(stream.durl) || stream.durl.length !== 1 || !stream.durl[0]?.url) {
+    throw new Error(t('bilibiliMp4Unavailable'));
+  }
+  const mediaUrl = new URL(stream.durl[0].url);
+  const isBilibiliCdn = /\.bilivideo\.(?:com|cn)$/.test(mediaUrl.hostname)
+    || mediaUrl.hostname === 'upos-hz-mirrorakam.akamaized.net';
+  if (!['http:', 'https:'].includes(mediaUrl.protocol) || mediaUrl.username || mediaUrl.password
+      || mediaUrl.port || !isBilibiliCdn) {
+    throw new Error(t('bilibiliVideoUnavailable'));
+  }
+  mediaUrl.protocol = 'https:';
+  return mediaUrl.href;
+}
+
 async function pumpDownloadQueue() {
   if (queuePumpRunning) return;
   queuePumpRunning = true;
@@ -572,11 +619,18 @@ async function pumpDownloadQueue() {
       downloadQueueState.pending.length > 0
       && Object.keys(downloadQueueState.active).length < limit
     ) {
-      const item = downloadQueueState.pending.shift();
-      pendingConsumed++;
+      const item = downloadQueueState.pending[0];
+      // Playback resolution can take several seconds. Keep the job visible and
+      // deduplicated while the API calls are in progress.
+      if (!item.resolveBilibili) {
+        downloadQueueState.pending.shift();
+        pendingConsumed++;
+      }
       try {
         await validatePreparedBlob(item);
-        const downloadId = await handleDownload(item.url, item.filename);
+        item.path ||= resolveDownloadPath(item.filename);
+        const url = item.resolveBilibili ? await resolveBilibiliVideo(item.url) : item.url;
+        const downloadId = await downloadToPath(url, item.path);
         downloadQueueState.active[String(downloadId)] = item;
         if (earlySettled.has(downloadId)) {
           const failed = earlySettled.get(downloadId);
@@ -588,6 +642,11 @@ async function pumpDownloadQueue() {
         downloadQueueState.lastError = err.message || t('downloadFailedPlain');
         await releasePreparedBlob(item);
         console.error(`[ProfileDownloader] Could not start ${item.id}:`, err);
+      } finally {
+        if (item.resolveBilibili) {
+          downloadQueueState.pending.shift();
+          pendingConsumed++;
+        }
       }
       // Coalesced: no await, so a long queue does not wait on one write per item.
       started = persistDownloadQueue();
@@ -598,11 +657,11 @@ async function pumpDownloadQueue() {
   }
 }
 
-async function settleQueuedDownload(downloadId, failed) {
+async function settleQueuedDownload(downloadId, failed, { rememberEarly = true } = {}) {
   await downloadQueueLoaded;
   const key = String(downloadId);
   if (!downloadQueueState.active[key]) {
-    if (queuePumpRunning) earlySettled.set(Number(downloadId), failed);
+    if (rememberEarly && queuePumpRunning) earlySettled.set(Number(downloadId), failed);
     return;
   }
 
@@ -618,24 +677,13 @@ async function settleQueuedDownload(downloadId, failed) {
 
 async function reconcileActiveDownloads() {
   await downloadQueueLoaded;
-  let changed = false;
-
   for (const key of Object.keys(downloadQueueState.active)) {
-    const matches = await chrome.downloads.search({ id: Number(key) });
-    const download = matches[0];
+    const [download] = await chrome.downloads.search({ id: Number(key) });
     if (download?.state === 'in_progress') continue;
 
-    const item = downloadQueueState.active[key];
-    delete downloadQueueState.active[key];
-    if (download?.state === 'complete') {
-      downloadQueueState.completed++;
-      await recordCompletedDownload(item, Number(key));
-    } else downloadQueueState.failed++;
-    changed = true;
-    await releasePreparedBlob(item);
+    await settleQueuedDownload(Number(key), download?.state !== 'complete', { rememberEarly: false });
   }
 
-  if (changed) await persistDownloadQueue();
   pumpDownloadQueue();
 }
 

@@ -12,7 +12,7 @@
     "message": "Profile Media Downloader"
   },
   "subtitle": {
-    "message": "从 X / TikTok / 抖音 / 快手 / Instagram / 微博 / OnlyFans 下载媒体"
+    "message": "从 X / TikTok / 小红书 / 抖音 / 快手 / 哔哩哔哩 / Instagram / 微博 / OnlyFans 下载媒体"
   },
   "detectingPlatform": {
     "message": "正在识别平台..."
@@ -84,7 +84,7 @@
     "message": "未检测到活动标签页。"
   },
   "unsupportedPlatform": {
-    "message": "当前不是受支持的平台。请打开 X、TikTok、抖音、快手、Instagram、微博或 OnlyFans。"
+    "message": "当前不是受支持的平台。请打开 X、TikTok、小红书、抖音、快手、哔哩哔哩、Instagram、微博或 OnlyFans。"
   },
   "navigateToProfile": {
     "message": "请先进入用户个人主页。"
@@ -92,8 +92,11 @@
   "noMediaFound": {
     "message": "此页面未找到媒体，请向下滚动加载更多内容后重试。"
   },
-  "extensionUpdated": {
-    "message": "扩展已更新，请刷新此页面后重新打开扩展。"
+  "contentScriptUnavailable": {
+    "message": "扩展无法连接到当前页面。请刷新页面；如果仍然失败，请检查扩展对此网站的访问权限。"
+  },
+  "contentScriptTimeout": {
+    "message": "页面响应超时。请等待页面加载完成，再重新打开扩展。"
   },
   "initFailed": {
     "message": "初始化失败。"
@@ -115,8 +118,20 @@
   "platformDouyin": {
     "message": "抖音"
   },
+  "bilibiliMp4Unavailable": {
+    "message": "B 站未返回单文件 MP4 视频流"
+  },
+  "bilibiliVideoUnavailable": {
+    "message": "无法读取 B 站视频"
+  },
+  "platformBilibili": {
+    "message": "哔哩哔哩"
+  },
   "platformKuaishou": {
     "message": "快手"
+  },
+  "platformXiaohongshu": {
+    "message": "小红书"
   },
   "platformInstagram": {
     "message": "Instagram"
@@ -145,6 +160,14 @@
   },
   "kuaishouId": {
     "message": "快手号：$ID$",
+    "placeholders": {
+      "id": {
+        "content": "$1"
+      }
+    }
+  },
+  "xiaohongshuId": {
+    "message": "小红书号：$ID$",
     "placeholders": {
       "id": {
         "content": "$1"

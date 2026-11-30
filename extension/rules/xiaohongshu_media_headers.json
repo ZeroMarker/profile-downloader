@@ -1,0 +1,29 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "Referer",
+          "operation": "set",
+          "value": "https://www.xiaohongshu.com/"
+        }
+      ]
+    },
+    "condition": {
+      "requestDomains": [
+        "xhscdn.com",
+        "ci.xiaohongshu.com",
+        "picasso-static.xiaohongshu.com"
+      ],
+      "resourceTypes": [
+        "image",
+        "media",
+        "xmlhttprequest",
+        "other"
+      ]
+    }
+  }
+]

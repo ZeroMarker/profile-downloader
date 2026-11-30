@@ -118,20 +118,25 @@ test('popup preserves source-page failure messages when restoring and completing
   assert.equal(vm.runInContext('state.isDownloading', context), false);
 });
 
-function contentHarness(initialPath = '/alice') {
+function contentHarness(initialPath = '/alice', localHtml = null, hostname = 'x.com', pageDocument = {}) {
   const callbacks = {};
   const posted = [];
   let imageName = 'alice';
   let imageOwner = 'alice';
-  const location = { hostname: 'x.com', origin: 'https://x.com', protocol: 'https:', pathname: initialPath, href: 'https://x.com' + initialPath };
+  const origin = 'https://' + hostname;
+  const location = { hostname, origin, protocol: 'https:', pathname: initialPath, href: origin + initialPath };
+  if (localHtml !== null) Object.assign(location, {
+    hostname: '', origin: 'null', protocol: 'file:', pathname: '/alice.html', href: 'file:///alice.html',
+  });
   const document = {
     title: '',
-    documentElement: { innerHTML: '' }, body: {},
+    documentElement: { innerHTML: localHtml ?? '' }, body: {},
     querySelector: () => null,
     querySelectorAll: (selector) => selector === 'img[src*="pbs.twimg.com/media"], img[data-src*="pbs.twimg.com/media"]'
       ? [{ src: `https://pbs.twimg.com/media/${imageName}.jpg`, closest: (selector) =>
         selector === 'a[href*="/status/"]' && imageOwner
           ? { href: `https://x.com/${imageOwner}/status/123/photo/1` } : null }] : [],
+    ...pageDocument,
   };
   const context = vm.createContext({
     URL, console: quiet, setTimeout, clearTimeout,
@@ -148,11 +153,40 @@ function contentHarness(initialPath = '/alice') {
   return {
     callbacks, document, posted,
     navigate(next, image = next.slice(1), owner = next.split('/')[1]) {
-      location.pathname = next; location.href = 'https://x.com' + next; imageName = image; imageOwner = owner;
+      location.pathname = next; location.href = origin + next; imageName = image; imageOwner = owner;
     },
     extract: () => new Promise((resolve) => callbacks.message({ action: 'extractMedia' }, {}, resolve)),
   };
 }
+
+test('Bilibili scans loaded space videos and clears them when the profile changes', async () => {
+  const image = (href) => ({
+    src: 'https://i0.hdslb.com/bfs/archive/cover.jpg',
+    getAttribute: () => null,
+    closest: () => ({ href }),
+  });
+  let cards = [
+    image('https://www.bilibili.com/en/video/BV1xx411c7mD?spm_id_from=1'),
+    image('https://www.bilibili.com/video/BV1xx411c7mD'),
+    image('https://example.com/video/BV1xx411c7mE'),
+  ];
+  const page = contentHarness('/en/123/upload/video', null, 'space.bilibili.com', {
+    querySelector: (selector) => selector.includes('#h-name') ? { textContent: '示例 UP 主' } : null,
+    querySelectorAll: (selector) => selector === 'a[href*="/video/"] img' ? cards : [],
+  });
+  const first = await page.extract();
+  assert.equal(first.platform, 'bilibili');
+  assert.equal(first.profileInfo.display_name, '示例 UP 主');
+  assert.deepEqual(Array.from(first.media, ({ id, username, url }) => [id, username, url]), [
+    ['BV1xx411c7mD', '123', 'https://www.bilibili.com/video/BV1xx411c7mD'],
+  ]);
+  cards = [image('https://www.bilibili.com/video/av123')];
+  assert.equal((await page.extract()).media.length, 2);
+  page.navigate('/456');
+  assert.deepEqual(Array.from((await page.extract()).media, ({ id, username }) => [id, username]), [['av123', '456']]);
+  page.navigate('/456/favlist');
+  assert.equal((await page.extract()).media.length, 0);
+});
 
 test('SPA profiles are isolated while tabs within one profile retain accumulated media', async () => {
   const page = contentHarness();
@@ -273,6 +307,49 @@ function backgroundHarness(stored, history = {}, existingDownloads = []) {
   vm.runInContext(source('background.js'), context);
   return { context, started, released, callbacks, downloads, searches, writes: () => writes, invalidateSource() { sourceValid = false; }, persisted: () => persisted && { ...persisted, pending: persistedPending.slice(persisted.pendingConsumed || 0) }, history: () => persistedHistory, run: (code) => vm.runInContext(code, context) };
 }
+
+test('Bilibili resolves a queued video to an MP4 and rejects unsupported streams', async () => {
+  const bg = backgroundHarness();
+  const requests = [];
+  let releaseView;
+  const waitForView = new Promise((resolve) => { releaseView = resolve; });
+  let stream = { format: 'mp4', durl: [{ url: 'https://upos-hz-mirrorakam.akamaized.net/video.mp4?token=abc' }] };
+  Object.assign(bg.context, {
+    AbortSignal, URLSearchParams,
+    async fetch(rawUrl, options) {
+      const url = new URL(rawUrl);
+      requests.push({ url, options });
+      if (requests.length === 1) await waitForView;
+      const data = url.pathname.endsWith('/view') ? { pages: [{ cid: 42 }, { cid: 43 }] } : stream;
+      return { ok: true, json: async () => ({ code: 0, data }) };
+    },
+  });
+  bg.context.video = {
+    id: 'BV1xx411c7mD', url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+    filename: 'bilibili/123/BV1xx411c7mD.mp4', resolveBilibili: true,
+  };
+  assert.equal((await bg.run('enqueueDownloadBatch([video])')).queued, 1);
+  assert.equal((await bg.run('getDownloadQueueStatus()')).pending, 1);
+  assert.equal((await bg.run('enqueueDownloadBatch([video])')).skipped, 1);
+  releaseView();
+  await flush();
+  assert.equal(bg.started[0].url, stream.durl[0].url);
+  assert.equal(bg.started[0].filename, 'ProfileDownloader/bilibili/123/BV1xx411c7mD.mp4');
+  assert.deepEqual(requests.map(({ url }) => url.pathname), ['/x/web-interface/view', '/x/player/playurl']);
+  assert.equal(requests[1].url.searchParams.get('cid'), '42');
+  assert.equal(requests[1].url.searchParams.get('fnval'), '1');
+
+  stream = { format: 'mp4', durl: [{ url: 'https://example.com/video.mp4' }] };
+  await bg.run("enqueueDownloadBatch([{ ...video, filename: 'unsafe.mp4' }])");
+  await flush();
+  stream = { dash: {} };
+  await bg.run("enqueueDownloadBatch([{ ...video, filename: 'unsupported.mp4' }])");
+  await flush();
+  assert.equal(bg.started.length, 1);
+  const status = await bg.run('getDownloadQueueStatus()');
+  assert.equal(status.failed, 2);
+  assert.match(status.lastError, /single MP4 stream/);
+});
 
 test('prepared and ordinary batches share the limit and advance on completion/failure', async () => {
   const bg = backgroundHarness();
@@ -746,6 +823,317 @@ test('Kuaishou reads profile metadata and media from INIT_STATE', async () => {
 });
 
 
+test('Xiaohongshu reads profile metadata, videos, and image notes from __INITIAL_STATE__ and feed API', async () => {
+  const listeners = [];
+  const callbacks = {};
+  const location = {
+    hostname: 'www.xiaohongshu.com',
+    origin: 'https://www.xiaohongshu.com',
+    protocol: 'https:',
+    pathname: '/user/profile/5f1a2b3c0000000001001234',
+  };
+  const state = {
+    user: {
+      userPageData: {
+        _rawValue: {
+          basicInfo: {
+            nickname: '小红书博主',
+            redId: 'xhs_8888',
+            desc: '分享日常',
+            imageb: 'http://sns-avatar-qc.xhscdn.com/avatar/a.jpg',
+          },
+          interactions: [
+            { type: 'fans', count: '1.2万' },
+            { type: 'follows', count: '56' },
+          ],
+        },
+      },
+      notes: [[
+        {
+          id: '660000000000000001000001',
+          noteCard: {
+            note_id: '660000000000000001000001',
+            display_title: '图文笔记',
+            type: 'normal',
+            user: { user_id: '5f1a2b3c0000000001001234', nickname: '小红书博主' },
+            cover: { url_default: 'http://sns-webpic-qc.xhscdn.com/cover1.webp' },
+          },
+        },
+        {
+          id: '660000000000000001000002',
+          noteCard: {
+            note_id: '660000000000000001000002',
+            display_title: '视频笔记',
+            type: 'video',
+            time: 1700000002000,
+            user: { user_id: '5f1a2b3c0000000001001234', nickname: '小红书博主' },
+            cover: { url_default: 'https://sns-webpic-qc.xhscdn.com/vcover.webp' },
+            video: {
+              media: {
+                stream: {
+                  h264: [
+                    { master_url: 'http://sns-video-bd.xhscdn.com/low.mp4', video_bitrate: 500 },
+                    { master_url: 'https://sns-video-bd.xhscdn.com/high.mp4', video_bitrate: 2000 },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        {
+          id: '660000000000000001000099',
+          noteCard: {
+            note_id: '660000000000000001000099',
+            type: 'normal',
+            user: { user_id: 'other_user_id_9999999999', nickname: '其他作者' },
+            cover: { url_default: 'https://sns-webpic-qc.xhscdn.com/foreign.webp' },
+          },
+        },
+      ]],
+    },
+  };
+  const window = {
+    location,
+    __INITIAL_STATE__: state,
+    fetch: async () => ({
+      headers: { get: () => 'application/json' },
+      clone() {
+        return {
+          json: async () => ({
+            data: {
+              items: [{
+                id: '660000000000000001000001',
+                note_card: {
+                  note_id: '660000000000000001000001',
+                  title: '图文笔记',
+                  type: 'normal',
+                  time: 1700000001000,
+                  user: { user_id: '5f1a2b3c0000000001001234', nickname: '小红书博主' },
+                  image_list: [
+                    { info_list: [{ image_scene: 'WB_PRV', url: 'https://sns-webpic-qc.xhscdn.com/p1.webp' }, { image_scene: 'WB_DFT', url: 'https://sns-webpic-qc.xhscdn.com/full1.webp' }] },
+                    { url_default: 'https://sns-webpic-qc.xhscdn.com/full2.webp' },
+                  ],
+                },
+              }],
+            },
+          }),
+        };
+      },
+    }),
+    addEventListener(type, fn) { if (type === 'message') listeners.push(fn); },
+    postMessage(data) { queueMicrotask(() => listeners.forEach((fn) => fn({ source: window, data }))); },
+  };
+  const document = {
+    documentElement: { innerHTML: '' }, body: {}, title: '',
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const context = vm.createContext({
+    URL, console: quiet, setTimeout, clearTimeout,
+    performance: { getEntriesByType: () => [] }, document, window,
+    XMLHttpRequest: class { send() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    chrome: { runtime: { sendMessage() {}, onMessage: { addListener(fn) { callbacks.message = fn; } } } },
+  });
+  vm.runInContext(source('xiaohongshu_media_interceptor.js'), context);
+  vm.runInContext(source('content_script.js'), context);
+  await flush();
+  const extract = () => new Promise((resolve) => callbacks.message({ action: 'extractMedia' }, {}, resolve));
+  const initial = await extract();
+  assert.equal(initial.profileInfo.username, 'xhs_8888');
+  assert.equal(initial.profileInfo.profile_id, '5f1a2b3c0000000001001234');
+  assert.equal(initial.profileInfo.display_name, '小红书博主');
+  assert.equal(initial.profileInfo.follower_count, 12000);
+  assert.equal(initial.profileInfo.following_count, 56);
+  assert.equal(initial.profileInfo.avatar_url, 'https://sns-avatar-qc.xhscdn.com/avatar/a.jpg');
+  assert.deepEqual(Array.from(initial.media, (item) => item.id),
+    ['xhs_660000000000000001000001_img_0', 'xhs_660000000000000001000002_video']);
+  assert.equal(initial.media[1].url, 'https://sns-video-bd.xhscdn.com/high.mp4');
+
+  // Triggering a feed response upgrades the cover-only note to its full image_list.
+  await window.fetch('https://edith.xiaohongshu.com/api/sns/web/v1/feed');
+  await flush();
+  const upgraded = await extract();
+  assert.deepEqual(Array.from(upgraded.media, (item) => item.id),
+    ['xhs_660000000000000001000001_img_0', 'xhs_660000000000000001000001_img_1', 'xhs_660000000000000001000002_video']);
+  assert.equal(upgraded.media[0].url, 'https://sns-webpic-qc.xhscdn.com/full1.webp');
+  assert.equal(upgraded.media[1].url, 'https://sns-webpic-qc.xhscdn.com/full2.webp');
+
+  const popup = vm.createContext({ console: quiet, document: { querySelector: () => null, addEventListener() {} } });
+  vm.runInContext(source('popup.js'), popup);
+  popup.item = upgraded.media[2];
+  assert.equal(vm.runInContext('generateFilename(item)', popup), 'xiaohongshu/xhs_8888_小红书博主/xhs_660000000000000001000002_video.mp4');
+});
+
+
+test('Xiaohongshu fetches media in the source page and rejects disallowed hosts or HTML', async () => {
+  const posted = [];
+  let listener;
+  const window = {
+    location: { pathname: '/user/profile/5f1a2b3c0000000001001234' },
+    addEventListener(type, fn) { if (type === 'message') listener = fn; },
+    postMessage(data) { posted.push(data); },
+    fetch: async (url) => ({
+      ok: true,
+      headers: { get: () => url.includes('html') ? 'text/html' : 'image/webp' },
+      blob: async () => ({ size: 4096, type: 'image/webp' }),
+    }),
+  };
+  const context = vm.createContext({
+    URL, console: quiet, window,
+    document: { querySelectorAll: () => [] },
+    XMLHttpRequest: class { send() {} },
+  });
+  context.URL = Object.assign(URL, { createObjectURL: () => 'blob:https://www.xiaohongshu.com/img', revokeObjectURL() {} });
+  vm.runInContext(source('xiaohongshu_media_interceptor.js'), context);
+
+  listener({ source: window, data: { source: 'profile-downloader', type: 'xiaohongshu-download-request', requestId: '1', url: 'https://sns-webpic-qc.xhscdn.com/a.webp' } });
+  await flush();
+  assert.equal(posted.at(-1).success, true);
+  assert.equal(posted.at(-1).blobUrl, 'blob:https://www.xiaohongshu.com/img');
+
+  listener({ source: window, data: { source: 'profile-downloader', type: 'xiaohongshu-download-request', requestId: '2', url: 'https://sns-webpic-qc.xhscdn.com/html' } });
+  await flush();
+  assert.equal(posted.at(-1).success, false);
+  assert.match(posted.at(-1).error, /invalid media/i);
+
+  listener({ source: window, data: { source: 'profile-downloader', type: 'xiaohongshu-download-request', requestId: '3', url: 'https://www.xiaohongshu.com/explore/123' } });
+  await flush();
+  assert.equal(posted.at(-1).success, false);
+  assert.match(posted.at(-1).error, /Unsupported Xiaohongshu media URL/);
+});
+
+
+test('TikTok captures videos, photo slideshows, and profile metadata from hydration state and downloads images in-page', async () => {
+  const listeners = [];
+  const callbacks = {};
+  const postedDownloadResults = [];
+  const location = {
+    hostname: 'www.tiktok.com',
+    origin: 'https://www.tiktok.com',
+    protocol: 'https:',
+    pathname: '/@alice',
+  };
+  const hydration = {
+    __DEFAULT_SCOPE__: {
+      'webapp.user-detail': {
+        userInfo: {
+          user: {
+            uniqueId: 'alice',
+            nickname: 'Alice ✨',
+            avatarLarger: 'https://p16-sign.tiktokcdn-us.com/avatar.jpeg',
+            signature: 'creator bio',
+          },
+          stats: { followerCount: 50000, followingCount: 12, videoCount: 88 },
+        },
+      },
+      'webapp.item-list': {
+        itemList: [
+          {
+            id: '7300000000000000001',
+            desc: 'my video',
+            createTime: 1700000000,
+            author: { uniqueId: 'alice', nickname: 'Alice ✨' },
+            video: {
+              cover: 'https://p16-sign.tiktokcdn-us.com/cover.jpeg',
+              bitrateInfo: [
+                { Bitrate: 500000, PlayAddr: { UrlList: ['https://v16-webapp.tiktokcdn-us.com/video/tos/low.mp4'] } },
+                { Bitrate: 1500000, PlayAddr: { UrlList: ['https://v16-webapp.tiktokcdn-us.com/video/tos/high.mp4'] } },
+              ],
+            },
+          },
+          {
+            id: '7300000000000000002',
+            desc: 'my photo post',
+            createTime: 1700000010,
+            author: { uniqueId: 'alice', nickname: 'Alice ✨' },
+            imagePost: {
+              images: [
+                { imageURL: { urlList: ['https://p16-sign.tiktokcdn-us.com/photo1.jpeg'] } },
+                { imageURL: { urlList: ['https://p16-sign.tiktokcdn-us.com/photo2.jpeg'] } },
+              ],
+            },
+          },
+          {
+            id: '7300000000000000099',
+            desc: 'other author',
+            author: { uniqueId: 'bob', nickname: 'Bob' },
+            video: { playAddr: 'https://v16-webapp.tiktokcdn-us.com/video/tos/bob.mp4' },
+          },
+        ],
+      },
+    },
+  };
+  const window = {
+    location,
+    fetch: async () => ({
+      ok: true,
+      headers: { get: () => 'image/jpeg' },
+      blob: async () => ({ size: 12000, type: 'image/jpeg' }),
+    }),
+    addEventListener(type, fn) { if (type === 'message') listeners.push(fn); },
+    postMessage(data) {
+      if (data?.type === 'tiktok-download-result') postedDownloadResults.push(data);
+      queueMicrotask(() => listeners.forEach((fn) => fn({ source: window, data })));
+    },
+  };
+  const document = {
+    documentElement: { innerHTML: '' },
+    body: {},
+    title: '',
+    querySelector: () => null,
+    querySelectorAll: (sel) => sel.includes('__UNIVERSAL_DATA_FOR_REHYDRATION__')
+      ? [{ textContent: JSON.stringify(hydration) }]
+      : [],
+  };
+  const context = vm.createContext({
+    URL: Object.assign(function (...args) { return new URL(...args); }, {
+      createObjectURL: () => 'blob:https://www.tiktok.com/photo',
+      revokeObjectURL() {},
+    }),
+    console: quiet,
+    setTimeout,
+    clearTimeout,
+    fetch: window.fetch,
+    performance: { getEntriesByType: () => [] },
+    document,
+    window,
+    XMLHttpRequest: class { open() {} send() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    chrome: { runtime: { sendMessage() {}, onMessage: { addListener(fn) { callbacks.message = fn; } } } },
+  });
+  vm.runInContext(source('tiktok_video_interceptor.js'), context);
+  vm.runInContext(source('content_script.js'), context);
+  await flush();
+
+  const extract = () => new Promise((resolve) => callbacks.message({ action: 'extractMedia' }, {}, resolve));
+  const result = await extract();
+  assert.equal(result.profileInfo.username, 'alice');
+  assert.equal(result.profileInfo.display_name, 'Alice ✨');
+  assert.equal(result.profileInfo.follower_count, 50000);
+  assert.equal(result.profileInfo.post_count, 88);
+  assert.deepEqual(Array.from(result.media, (item) => item.id), [
+    'tt_7300000000000000001',
+    'tt_7300000000000000002_img_0',
+    'tt_7300000000000000002_img_1',
+  ]);
+  assert.equal(result.media[0].url, 'https://v16-webapp.tiktokcdn-us.com/video/tos/high.mp4');
+  assert.equal(result.media[1].media_type, 'Image');
+  assert.equal(result.media[1].post_url, 'https://www.tiktok.com/@alice/photo/7300000000000000002');
+  assert.equal(result.media[0].display_name, 'Alice ✨');
+
+  // Verify TikTok interceptor accepts image blobs (even < 100KB) for photo posts.
+  window.postMessage({
+    source: 'profile-downloader',
+    type: 'tiktok-download-request',
+    requestId: 'img-1',
+    url: 'https://p16-sign.tiktokcdn-us.com/photo1.jpeg',
+  });
+  await flush();
+  assert.equal(postedDownloadResults.at(-1).success, true);
+  assert.equal(postedDownloadResults.at(-1).blobUrl, 'blob:https://www.tiktok.com/photo');
+});
+
+
 test('download paths preserve Douyin folders and Chinese nicknames safely', async () => {
   const bg = backgroundHarness();
   await bg.run("handleDownload('https://cdn.example.com/v.mp4', 'douyin/alice_小明/video.mp4')");
@@ -768,7 +1156,7 @@ test('all platforms use platform/ID_nickname folders after WASM processing', asy
   vm.runInContext(source('popup.js'), popup);
   vm.runInContext(`wasm = { process_media_batch: input => JSON.stringify(JSON.parse(input).map(({ display_name, ...item }) => item)) }; state.wasmReady = true;`, popup);
   const bg = backgroundHarness();
-  for (const platform of ['twitter', 'tiktok', 'instagram', 'weibo', 'onlyfans', 'douyin', 'kuaishou']) {
+  for (const platform of ['twitter', 'tiktok', 'instagram', 'weibo', 'onlyfans', 'douyin', 'kuaishou', 'xiaohongshu']) {
     popup.items = [{ id: 'post1', platform, username: 'creator', display_name: '昵称/测试', media_type: 'Video' }];
     const filename = vm.runInContext('generateFilename(processMedia(items)[0])', popup);
     assert.equal(filename, `${platform}/creator_昵称_测试/post1.mp4`);
@@ -828,6 +1216,17 @@ test('video and image downloads queue only the matching media types', async () =
   assert.deepEqual(Array.from(batches[1], (item) => item.id), ['i1']);
   await vm.runInContext("startDownload('selected')", context);
   assert.equal(batches.length, 2, 'an empty selection must not queue a batch');
+
+  vm.runInContext(`
+    state.platform = 'bilibili';
+    state.mediaItems = [{
+      id: 'BV1xx411c7mD', media_type: 'Video', platform: 'bilibili', username: '123',
+      url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+    }];
+  `, context);
+  await vm.runInContext("startDownload('videos')", context);
+  assert.equal(batches[2][0].resolveBilibili, true);
+  assert.equal(batches[2][0].filename, 'bilibili/123/BV1xx411c7mD.mp4');
 });
 
 test('popup strings resolve through chrome.i18n placeholders', () => {
@@ -869,4 +1268,113 @@ test('locale catalogs cover the same keys and declare their placeholders', () =>
       }
     }
   }
+});
+
+test('popup injects the content script immediately and retries when its receiver is missing', async () => {
+  const calls = [];
+  const response = { media: [] };
+  const chrome = {
+    runtime: {},
+    tabs: {
+      sendMessage(tabId, message, options, callback) {
+        calls.push('send');
+        assert.equal(tabId, 17);
+        assert.equal(message.action, 'extractMedia');
+        assert.equal(options.frameId, 0);
+        if (calls.length === 1) {
+          chrome.runtime.lastError = { message: 'Receiving end does not exist.' };
+          callback();
+          delete chrome.runtime.lastError;
+        } else {
+          callback(response);
+        }
+      },
+    },
+    scripting: {
+      async executeScript(options) {
+        calls.push('inject');
+        assert.equal(options.target.tabId, 17);
+        assert.equal(options.injectImmediately, true);
+        assert.equal(options.files[0], 'content_script.js');
+      },
+    },
+  };
+  const context = vm.createContext({
+    chrome, console: quiet, setTimeout, clearTimeout,
+    document: { querySelector: () => null, addEventListener() {} },
+  });
+  vm.runInContext(source('popup.js'), context);
+  assert.equal(await vm.runInContext("extractMediaFromTab(17, 'douyin')", context), response);
+  assert.deepEqual(calls, ['send', 'inject', 'send']);
+});
+
+test('startup reconciliation and a completion event settle a download only once', async () => {
+  const bg = backgroundHarness();
+  await flush();
+  bg.run(`downloadQueueState.active['99'] = { path: 'ProfileDownloader/a.jpg', url: 'https://cdn.example.com/a.jpg' }`);
+  let finishSearch;
+  const searching = new Promise((resolve) => {
+    bg.context.chrome.downloads.search = () => new Promise((finish) => {
+      finishSearch = finish;
+      resolve();
+    });
+  });
+  const reconciliation = bg.run('reconcileActiveDownloads()');
+  await searching;
+  await bg.run('settleQueuedDownload(99, false)');
+  finishSearch([{ state: 'complete' }]);
+  await reconciliation;
+  const status = await bg.run('getDownloadQueueStatus()');
+  assert.equal(status.completed, 1);
+  assert.equal(status.active, 0);
+  assert.equal(bg.history()['ProfileDownloader/a.jpg'], 99);
+});
+
+test('queued downloads retain their saved destination when the default directory changes', async () => {
+  const bg = backgroundHarness();
+  await flush();
+  bg.run('settings.maxConcurrent = 1');
+  await bg.run(`enqueueDownloadBatch([
+    { id: 'a', filename: 'a.jpg', url: 'https://cdn.example.com/a.jpg' },
+    { id: 'b', filename: 'b.jpg', url: 'https://cdn.example.com/b.jpg' },
+  ])`);
+  await flush();
+  bg.run("settings.downloadPath = 'NewFolder'");
+  await bg.run('settleQueuedDownload(1, false)');
+  await flush();
+  assert.equal(bg.started[1].filename, 'ProfileDownloader/b.jpg');
+  await bg.run('settleQueuedDownload(2, false)');
+  assert.equal(bg.history()['ProfileDownloader/b.jpg'], 2);
+});
+
+test('popup detects the platform from local HTML with a generic filename', async () => {
+  const elements = new Map();
+  const localPage = contentHarness('/alice', '<link rel="canonical" href="https://www.instagram.com/alice/">');
+  const context = vm.createContext({
+    URL, console: quiet, setTimeout, clearTimeout,
+    document: {
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector(selector) {
+        if (!elements.has(selector)) elements.set(selector, {
+          style: {}, classList: { add() {}, remove() {} }, addEventListener() {},
+        });
+        return elements.get(selector);
+      },
+    },
+    chrome: {
+      i18n: fakeI18n,
+      runtime: {},
+      tabs: {
+        async query() { return [{ id: 17, url: 'file:///alice.html' }]; },
+        sendMessage(tabId, request, options, callback) {
+          localPage.callbacks.message(request, {}, callback);
+        },
+      },
+    },
+  });
+  vm.runInContext(source('popup.js'), context);
+  await vm.runInContext('init()', context);
+  assert.equal(vm.runInContext('state.platform', context), 'instagram');
+  assert.equal(elements.get('#platform-text').textContent, fakeI18n.getMessage('platformDetected', ['Instagram']));
 });

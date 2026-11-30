@@ -1,0 +1,29 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "Referer",
+          "operation": "set",
+          "value": "https://www.bilibili.com/"
+        }
+      ]
+    },
+    "condition": {
+      "requestDomains": [
+        "bilivideo.com",
+        "bilivideo.cn",
+        "upos-hz-mirrorakam.akamaized.net"
+      ],
+      "resourceTypes": [
+        "image",
+        "media",
+        "xmlhttprequest",
+        "other"
+      ]
+    }
+  }
+]

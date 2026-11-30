@@ -130,10 +130,10 @@ function jsFallbackProcess(media) {
 function sendMessageWithTimeout(tabId, message, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error('Content script did not respond (timeout)'));
+      reject(new Error(t('contentScriptTimeout')));
     }, timeoutMs);
 
-    chrome.tabs.sendMessage(tabId, message, (response) => {
+    chrome.tabs.sendMessage(tabId, message, { frameId: 0 }, (response) => {
       clearTimeout(timer);
       const err = chrome.runtime.lastError;
       if (err) {
@@ -145,11 +145,32 @@ function sendMessageWithTimeout(tabId, message, timeoutMs = 5000) {
   });
 }
 
-function isRecoverableContentScriptError(err) {
+function isMissingContentScriptError(err) {
   const message = err?.message || '';
   return message.includes('Could not establish connection')
-    || message.includes('Receiving end does not exist')
-    || message.includes('Content script did not respond (timeout)');
+    || message.includes('Receiving end does not exist');
+}
+
+async function extractMediaFromTab(tabId, platform) {
+  const request = { action: 'extractMedia', platform };
+  const timeout = !platform || platform === 'tiktok' ? 15000 : 5000;
+  try {
+    return await sendMessageWithTimeout(tabId, request, timeout);
+  } catch (err) {
+    if (!isMissingContentScriptError(err)) throw err;
+    try {
+      // A page can stay interactive while the document_idle script is pending.
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['content_script.js'],
+        injectImmediately: true,
+      });
+    } catch (injectionError) {
+      console.warn('[ProfileDownloader] Content script injection failed:', injectionError);
+      throw err;
+    }
+    return sendMessageWithTimeout(tabId, request, timeout);
+  }
 }
 
 /**
@@ -171,27 +192,20 @@ async function init() {
     const url = new URL(tab.url);
     const hostname = url.hostname.toLowerCase();
     const isFileUrl = url.protocol === 'file:';
-    const isHost = (domain) => hostname === domain || hostname.endsWith('.' + domain);
+    const isHost = (domain) => !isFileUrl && (hostname === domain || hostname.endsWith('.' + domain));
 
     // Detect platform (pure JS, always works regardless of WASM)
     let platform;
-    if (isFileUrl) {
-      // For local HTML exports, try to detect from filename first
-      const path = decodeURIComponent(url.pathname).toLowerCase();
-      if (path.includes('twitter') || path.includes('x.com')) platform = 'twitter';
-      else if (path.includes('douyin') || path.includes('抖音')) platform = 'douyin';
-      else if (path.includes('kuaishou') || path.includes('快手')) platform = 'kuaishou';
-      else if (path.includes('tiktok')) platform = 'tiktok';
-      else if (path.includes('instagram')) platform = 'instagram';
-      else if (path.includes('onlyfans')) platform = 'onlyfans';
-      else if (path.includes('weibo') || path.includes('微博')) platform = 'weibo';
-      // If filename doesn't hint, content script will detect from page content
-    } else if (isHost('twitter.com') || isHost('x.com')) {
+    if (isHost('twitter.com') || isHost('x.com')) {
       platform = 'twitter';
     } else if (isHost('douyin.com')) {
       platform = 'douyin';
     } else if (isHost('kuaishou.com')) {
       platform = 'kuaishou';
+    } else if (isHost('xiaohongshu.com')) {
+      platform = 'xiaohongshu';
+    } else if (hostname === 'space.bilibili.com') {
+      platform = 'bilibili';
     } else if (isHost('tiktok.com')) {
       platform = 'tiktok';
     } else if (isHost('instagram.com')) {
@@ -202,7 +216,7 @@ async function init() {
       platform = 'weibo';
     }
 
-    if (!platform) {
+    if (!platform && !isFileUrl) {
       showError(t('unsupportedPlatform'));
       return;
     }
@@ -210,38 +224,37 @@ async function init() {
     state.platform = platform;
     state.tabId = tab.id;
 
-    // Show platform badge immediately
-    const badges = {
-      twitter: ['🐦', 'platformTwitter'],
-      tiktok: ['🎵', 'platformTiktok'],
-      douyin: ['🎵', 'platformDouyin'],
-      kuaishou: ['🎬', 'platformKuaishou'],
-      instagram: ['📸', 'platformInstagram'],
-      onlyfans: ['🔐', 'platformOnlyfans'],
-      weibo: ['🧣', 'platformWeibo'],
-    };
-    const [icon, labelKey] = badges[platform] || ['❓', null];
-    updatePlatformBadge(icon, labelKey ? t(labelKey) : platform);
+    if (platform) renderPlatformBadge(platform);
 
     // Check if we're on a profile page (not homepage/feed)
     // For file:// URLs, skip this check — content script handles it
     if (!isFileUrl) {
       const pathSegments = url.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
-      if (pathSegments.length === 0) {
+      if (pathSegments.length === 0
+          || (platform === 'bilibili'
+            && !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?\d+(?:\/(?:video|upload\/video))?\/?$/i.test(url.pathname))
+          || (platform === 'xiaohongshu'
+            && !/^\/user\/profile\/[^/]+\/?$/i.test(url.pathname))) {
         showError(t('navigateToProfile'));
         return;
       }
     }
 
     // Extract media from the page via content script (with timeout)
-    const response = await sendMessageWithTimeout(tab.id, {
-      action: 'extractMedia',
-      platform: state.platform,
-    }, state.platform === 'tiktok' ? 15000 : 5000);
+    const response = await extractMediaFromTab(tab.id, state.platform);
 
     if (response?.error) {
       showError(response.error);
       return;
+    }
+
+    if (isFileUrl) {
+      if (!response?.platform) {
+        showError(t('unsupportedPlatform'));
+        return;
+      }
+      state.platform = response.platform;
+      renderPlatformBadge(state.platform);
     }
 
     if (response?.profileInfo) {
@@ -261,8 +274,8 @@ async function init() {
       showError(t('noMediaFound'));
     }
   } catch (err) {
-    if (isRecoverableContentScriptError(err)) {
-      showError(t('extensionUpdated'));
+    if (isMissingContentScriptError(err)) {
+      showError(t('contentScriptUnavailable'));
     } else {
       console.error('[ProfileDownloader] Init error:', err);
       showError(err.message || t('initFailed'));
@@ -347,6 +360,22 @@ function monitorDownloads() {
 /**
  * Update the platform badge at the top.
  */
+function renderPlatformBadge(platform) {
+  const badges = {
+    twitter: ['🐦', 'platformTwitter'],
+    tiktok: ['🎵', 'platformTiktok'],
+    douyin: ['🎵', 'platformDouyin'],
+    kuaishou: ['🎬', 'platformKuaishou'],
+    xiaohongshu: ['📕', 'platformXiaohongshu'],
+    bilibili: ['📺', 'platformBilibili'],
+    instagram: ['📸', 'platformInstagram'],
+    onlyfans: ['🔐', 'platformOnlyfans'],
+    weibo: ['🧣', 'platformWeibo'],
+  };
+  const [icon, labelKey] = badges[platform] || ['❓', null];
+  updatePlatformBadge(icon, labelKey ? t(labelKey) : platform);
+}
+
 function updatePlatformBadge(icon, text) {
   $('#platform-icon').textContent = icon;
   $('#platform-text').textContent = t('platformDetected', [text]);
@@ -363,6 +392,8 @@ function renderProfile(info) {
     ? (username === info.profile_id ? t('douyinUserId', [username]) : t('douyinHandle', [username]))
     : state.platform === 'kuaishou' && info.profile_id && info.profile_id !== username
     ? t('kuaishouId', [username])
+    : state.platform === 'xiaohongshu' && info.profile_id && info.profile_id !== username
+    ? t('xiaohongshuId', [username])
     : `@${username}`;
   $('#profile-display-name').textContent = info.display_name || '';
   const stats = [];
@@ -518,11 +549,18 @@ async function startDownload(scope = 'all') {
     const downloadItems = items.map((item) => ({
       id: item.id,
       url: item.url,
+      ...(item.platform === 'bilibili' && { resolveBilibili: true }),
       filename: generateFilename(item),
     }));
-    const response = ['tiktok', 'douyin', 'kuaishou'].includes(state.platform)
+    const inPageBatchActions = {
+      tiktok: 'downloadTikTokBatch',
+      douyin: 'downloadDouyinBatch',
+      kuaishou: 'downloadKuaishouBatch',
+      xiaohongshu: 'downloadXiaohongshuBatch',
+    };
+    const response = inPageBatchActions[state.platform]
       ? await chrome.tabs.sendMessage(state.tabId, {
-          action: state.platform === 'douyin' ? 'downloadDouyinBatch' : state.platform === 'kuaishou' ? 'downloadKuaishouBatch' : 'downloadTikTokBatch',
+          action: inPageBatchActions[state.platform],
           items: downloadItems,
         })
       : state.platform === 'onlyfans'

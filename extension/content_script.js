@@ -13,6 +13,10 @@
 (function () {
   'use strict';
 
+  // The popup may inject this script before the manifest's document_idle run.
+  if (globalThis.__profileDownloaderContentScriptInitialized) return;
+  globalThis.__profileDownloaderContentScriptInitialized = true;
+
   let platform = null;
   let accumulatedMedia = [];
   let accumulatedSeen = new Set();
@@ -24,10 +28,13 @@
   const preparedBlobUrls = new Set();
   const twitterVideoCandidates = new Map();
   const tiktokVideoCandidates = new Map();
+  const tiktokPhotoCandidates = new Map();
   const tiktokResolutionTasks = new Map();
   const tiktokDownloadRequests = new Map();
   let douyinProfile = null;
   let kuaishouProfile = null;
+  let xiaohongshuProfile = null;
+  let tiktokProfile = null;
   let instagramProfile = null;
   let onlyFansResolutionRunning = false;
 
@@ -50,6 +57,7 @@
       if (html.includes('twitter.com') || html.includes('x.com')) return 'twitter';
       if (html.includes('douyin.com')) return 'douyin';
       if (html.includes('kuaishou.com')) return 'kuaishou';
+      if (html.includes('xiaohongshu.com')) return 'xiaohongshu';
       if (html.includes('tiktok.com')) return 'tiktok';
       if (html.includes('instagram.com')) return 'instagram';
       if (html.includes('onlyfans.com')) return 'onlyfans';
@@ -57,6 +65,7 @@
       // Check page title
       const title = document.title.toLowerCase();
       if (title.includes('x') || title.includes('twitter')) return 'twitter';
+      if (title.includes('xiaohongshu') || title.includes('小红书')) return 'xiaohongshu';
       if (title.includes('tiktok')) return 'tiktok';
       if (title.includes('instagram')) return 'instagram';
       if (title.includes('onlyfans')) return 'onlyfans';
@@ -66,6 +75,8 @@
     if (isHost('twitter.com') || isHost('x.com')) return 'twitter';
     if (isHost('douyin.com')) return 'douyin';
     if (isHost('kuaishou.com')) return 'kuaishou';
+    if (isHost('xiaohongshu.com')) return 'xiaohongshu';
+    if (host === 'space.bilibili.com') return 'bilibili';
     if (isHost('tiktok.com')) return 'tiktok';
     if (isHost('instagram.com')) return 'instagram';
     if (isHost('onlyfans.com')) return 'onlyfans';
@@ -90,8 +101,10 @@
     }
     const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
     const segments = path.split('/').filter(Boolean);
+    if (platform === 'bilibili') return segments.find(segment => /^\d+$/.test(segment)) || '';
     if (platform === 'douyin' && segments[0] === 'user') return segments[1] || '';
     if (platform === 'kuaishou' && segments[0] === 'profile') return segments[1] || '';
+    if (platform === 'xiaohongshu' && segments[0] === 'user' && segments[1] === 'profile') return segments[2] || '';
     if (platform === 'weibo' && ['u', 'n'].includes(segments[0]?.toLowerCase())) {
       return (segments[1] || '').replace(/^@/, '');
     }
@@ -105,7 +118,9 @@
     const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
     const firstSegment = path.split('/')[0] || '';
     if (platform === 'douyin') return /^user\/[^/]+\/?$/.test(path);
+    if (platform === 'bilibili') return /^(?:[a-z]{2}(?:-[a-z]{2})?\/)?\d+(?:\/(?:video|upload\/video))?$/i.test(path);
     if (platform === 'kuaishou') return /^profile\/[^/]+\/?$/.test(path);
+    if (platform === 'xiaohongshu') return /^user\/profile\/[^/]+\/?$/.test(path);
     const excluded = ['home', 'explore', 'notifications', 'messages', 'bookmarks',
                       'settings', 'search', 'i', 'login', 'signup', 'register',
                       'about', 'privacy', 'tos', 'discover', 'foryou', 'following',
@@ -246,6 +261,8 @@
         window.postMessage({ source: 'profile-downloader', type: 'douyin-media-request' }, '*');
       } else if (platform === 'kuaishou') {
         window.postMessage({ source: 'profile-downloader', type: 'kuaishou-media-request' }, '*');
+      } else if (platform === 'xiaohongshu') {
+        window.postMessage({ source: 'profile-downloader', type: 'xiaohongshu-media-request' }, '*');
       } else if (platform === 'weibo') {
         window.postMessage({ source: 'profile-downloader', type: 'weibo-media-request' }, '*');
       }
@@ -254,7 +271,7 @@
   function setupPageMessageListener() {
     window.addEventListener('message', function(event) {
       if (event.data?.source === 'profile-downloader'
-          && ['twitter-videos', 'tiktok-videos', 'instagram-media', 'instagram-profile', 'onlyfans-media', 'weibo-media', 'douyin-media', 'kuaishou-media'].includes(event.data.type)
+          && ['twitter-videos', 'tiktok-videos', 'tiktok-media', 'instagram-media', 'instagram-profile', 'onlyfans-media', 'weibo-media', 'douyin-media', 'kuaishou-media', 'xiaohongshu-media'].includes(event.data.type)
           && !syncProfileContext()) return;
       if (event.source === window && platform === 'instagram'
           && event.data?.source === 'profile-downloader' && event.data.type === 'instagram-profile') {
@@ -305,6 +322,96 @@
               post_url: `https://www.kuaishou.com/short-video/${item.postId}`,
               platform: 'kuaishou', username, caption: item.caption || null, timestamp: item.timestamp,
               content_type: media.type === 'video' ? 'video/mp4' : 'image/jpeg' });
+          }
+        }
+      }
+      if (event.source === window && platform === 'xiaohongshu'
+          && event.data?.source === 'profile-downloader' && event.data.type === 'xiaohongshu-media') {
+        const profileId = extractUsername();
+        if (event.data.profile?.profile_id === profileId) xiaohongshuProfile = event.data.profile;
+        const username = xiaohongshuProfile?.username || profileId;
+        for (const item of event.data.items || []) {
+          if (item.ownerId !== profileId) continue;
+          const prefix = `xhs_${item.postId}_`;
+          if (!item.isCoverOnly) {
+            accumulatedMedia = accumulatedMedia.filter((existing) => !existing.id.startsWith(prefix));
+            for (const key of Array.from(accumulatedSeen)) {
+              if (key.startsWith(prefix)) accumulatedSeen.delete(key);
+            }
+          }
+          for (const media of item.media || []) {
+            let url;
+            try { url = new URL(media.url); } catch (_) { continue; }
+            if (!['https:', 'http:'].includes(url.protocol)) continue;
+            const host = url.hostname.toLowerCase();
+            const isXhsCdn = host === 'xhscdn.com'
+              || host.endsWith('.xhscdn.com')
+              || host === 'ci.xiaohongshu.com'
+              || host === 'picasso-static.xiaohongshu.com'
+              || /^sns-(?:img|video|webpic|avatar)-[a-z0-9-]+\.xiaohongshu\.com$/i.test(host);
+            if (!isXhsCdn) continue;
+            const id = `${prefix}${media.id}`;
+            if (accumulatedSeen.has(id)) continue;
+            accumulatedSeen.add(id);
+            accumulatedMedia.push({
+              id,
+              media_type: media.type === 'video' ? 'Video' : 'Image',
+              url: url.href,
+              thumbnail_url: media.thumbnail || null,
+              post_url: `https://www.xiaohongshu.com/explore/${item.postId}`,
+              platform: 'xiaohongshu',
+              username,
+              caption: item.caption || null,
+              timestamp: item.timestamp,
+              content_type: media.type === 'video' ? 'video/mp4' : 'image/jpeg',
+            });
+          }
+        }
+      }
+      if (event.source === window && platform === 'tiktok'
+          && event.data?.source === 'profile-downloader' && event.data.type === 'tiktok-media') {
+        const username = extractUsername();
+        if (event.data.profile?.username?.toLowerCase() === username.toLowerCase()) {
+          tiktokProfile = event.data.profile;
+        }
+        for (const item of event.data.items || []) {
+          if (item.owner ? item.owner.toLowerCase() !== username.toLowerCase() : profileHasChanged) continue;
+          for (const media of item.media || []) {
+            const url = normalizeTikTokVideoUrl(media.url);
+            if (!url) continue;
+            if (media.type === 'video') {
+              tiktokVideoCandidates.set(String(item.postId), url);
+              if (accumulatedSeen.has(String(item.postId))) continue;
+              accumulatedSeen.add(String(item.postId));
+              accumulatedMedia.push({
+                id: 'tt_' + item.postId,
+                media_type: 'Video',
+                url,
+                thumbnail_url: media.thumbnail || null,
+                post_url: `https://www.tiktok.com/@${username}/video/${item.postId}`,
+                platform: 'tiktok',
+                username,
+                caption: item.caption || null,
+                timestamp: item.timestamp || null,
+                content_type: 'video/mp4',
+              });
+            } else {
+              const id = `tt_${item.postId}_${media.id}`;
+              if (accumulatedSeen.has(id)) continue;
+              accumulatedSeen.add(id);
+              accumulatedMedia.push({
+                id,
+                media_type: 'Image',
+                url,
+                thumbnail_url: media.thumbnail || url,
+                post_url: `https://www.tiktok.com/@${username}/photo/${item.postId}`,
+                platform: 'tiktok',
+                username,
+                caption: item.caption || null,
+                timestamp: item.timestamp || null,
+                content_type: 'image/jpeg',
+              });
+            }
           }
         }
       }
@@ -668,7 +775,7 @@
     try {
       const url = new URL(decoded);
       if (!['http:', 'https:'].includes(url.protocol)) return null;
-      if (/\/@[^/]+\/video\/\d+/.test(url.pathname)) return null;
+      if (/\/@[^/]+\/(?:video|photo)\/\d+/.test(url.pathname)) return null;
       return url.href;
     } catch (_) {
       return null;
@@ -739,8 +846,26 @@
     return tiktokVideoCandidates.size;
   }
 
+  function extractTikTokPhotoUrls(item) {
+    const images = item?.imagePost?.images || item?.image_post_info?.images;
+    if (!Array.isArray(images) || images.length === 0) return [];
+    const urls = [];
+    for (const image of images) {
+      const url = normalizeTikTokVideoUrl(
+        image?.imageURL?.urlList
+        || image?.imageURL?.url_list
+        || image?.display_image?.url_list
+        || image?.urlList
+        || image?.url_list
+        || image?.url
+      );
+      if (url && !urls.includes(url)) urls.push(url);
+    }
+    return urls;
+  }
+
   function resolveTikTokPost(videoId, postUrl) {
-    if (tiktokVideoCandidates.has(videoId)) return Promise.resolve(true);
+    if (tiktokVideoCandidates.has(videoId) || tiktokPhotoCandidates.has(videoId)) return Promise.resolve(true);
     if (tiktokResolutionTasks.has(videoId)) return tiktokResolutionTasks.get(videoId);
 
     const generation = profileGeneration;
@@ -764,19 +889,27 @@
           visited.add(value);
           const item = value.itemStruct || value;
           const id = String(item.id || item.aweme_id || item.awemeId || '');
-          if (id === videoId && item.video) {
-            const candidates = [
-              item.video.playAddr,
-              item.video.downloadAddr,
-              item.video.play_addr?.url_list,
-              item.video.download_addr?.url_list,
-              item.video.bitRate?.[0]?.playAddr?.UrlList,
-              item.video.bitrateInfo?.[0]?.PlayAddr?.UrlList,
-            ];
-            const url = bestTikTokVideoUrl(candidates);
-            if (url) {
-              tiktokVideoCandidates.set(videoId, url);
+          if (id === videoId) {
+            const photos = extractTikTokPhotoUrls(item);
+            if (photos.length > 0) {
+              tiktokPhotoCandidates.set(videoId, photos);
               matched = true;
+              return;
+            }
+            if (item.video) {
+              const candidates = [
+                item.video.playAddr,
+                item.video.downloadAddr,
+                item.video.play_addr?.url_list,
+                item.video.download_addr?.url_list,
+                item.video.bitRate?.[0]?.playAddr?.UrlList,
+                item.video.bitrateInfo?.[0]?.PlayAddr?.UrlList,
+              ];
+              const url = bestTikTokVideoUrl(candidates);
+              if (url) {
+                tiktokVideoCandidates.set(videoId, url);
+                matched = true;
+              }
             }
           }
           Object.values(value).forEach(walk);
@@ -839,26 +972,58 @@
       }
     } catch (_) {}
 
-    const videoLinks = document.querySelectorAll('a[href*="/video/"]');
-    videoLinks.forEach((link) => {
+    const postLinks = document.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]');
+    postLinks.forEach((link) => {
       const href = link.href;
-      const owner = new URL(href, window.location.origin).pathname.match(/^\/@([^/]+)\/video\//)?.[1];
-      if (owner?.toLowerCase() !== username.toLowerCase()) return;
-      const match = href.match(/\/video\/(\d+)/);
-      if (match && !accumulatedSeen.has(match[1])) {
-        const videoUrl = tiktokVideoCandidates.get(match[1]);
+      const pathname = new URL(href, window.location.origin).pathname;
+      const match = pathname.match(/^\/@([^/]+)\/(video|photo)\/(\d+)/);
+      if (!match) return;
+      const [, owner, kind, postId] = match;
+      if (owner.toLowerCase() !== username.toLowerCase()) return;
+
+      if (kind === 'photo') {
+        const photos = tiktokPhotoCandidates.get(postId);
+        if (!photos) {
+          if (!accumulatedSeen.has(`tt_${postId}_img_0`)) {
+            resolveTikTokPost(postId, href).then((resolved) => {
+              if (resolved) debouncedScan();
+            });
+          }
+          return;
+        }
+        photos.forEach((photoUrl, index) => {
+          const id = `tt_${postId}_img_${index}`;
+          if (accumulatedSeen.has(id)) return;
+          accumulatedSeen.add(id);
+          accumulatedMedia.push({
+            id,
+            media_type: 'Image',
+            url: photoUrl,
+            thumbnail_url: photoUrl,
+            post_url: href,
+            platform: 'tiktok',
+            username,
+            content_type: 'image/jpeg',
+          });
+          found++;
+        });
+        return;
+      }
+
+      if (!accumulatedSeen.has(postId)) {
+        const videoUrl = tiktokVideoCandidates.get(postId);
         // A TikTok post URL returns HTML. Only expose an item when the
         // embedded page state gives us a real CDN media URL.
         if (!videoUrl) {
-          resolveTikTokPost(match[1], href).then((resolved) => {
+          resolveTikTokPost(postId, href).then((resolved) => {
             if (resolved) debouncedScan();
           });
           return;
         }
-        accumulatedSeen.add(match[1]);
+        accumulatedSeen.add(postId);
         const thumb = link.querySelector('img');
         accumulatedMedia.push({
-          id: 'tt_' + match[1],
+          id: 'tt_' + postId,
           media_type: 'Video',
           url: videoUrl,
           thumbnail_url: thumb?.src || null,
@@ -875,16 +1040,23 @@
   }
 
   function getTikTokProfile(username) {
-    const info = { username };
-    const nameEl = document.querySelector('h1[data-e2e="user-title"], h2[data-e2e="user-subtitle"]');
-    if (nameEl) info.display_name = nameEl.textContent.trim();
-    const avatarEl = document.querySelector('img[data-e2e="user-avatar"]');
-    if (avatarEl) info.avatar_url = avatarEl.src;
+    const info = { ...(tiktokProfile || {}), username: tiktokProfile?.username || username };
+    if (!info.display_name) {
+      const nameEl = document.querySelector('h2[data-e2e="user-subtitle"], h1[data-e2e="user-title"]');
+      if (nameEl) info.display_name = nameEl.textContent.trim();
+    }
+    if (!info.avatar_url) {
+      const avatarEl = document.querySelector('[data-e2e="user-avatar"] img, img[data-e2e="user-avatar"]');
+      if (avatarEl) info.avatar_url = avatarEl.src;
+    }
     return info;
   }
 
   function pagePlatform() {
-    return platform === 'douyin' ? 'douyin' : platform === 'kuaishou' ? 'kuaishou' : 'tiktok';
+    if (platform === 'douyin') return 'douyin';
+    if (platform === 'kuaishou') return 'kuaishou';
+    if (platform === 'xiaohongshu') return 'xiaohongshu';
+    return 'tiktok';
   }
 
   function downloadTikTokInPage(item) {
@@ -1328,11 +1500,52 @@
     return info;
   }
 
+  function bilibiliImage(img) {
+    for (const src of [img?.currentSrc, img?.src, img?.getAttribute('data-src')]) {
+      if (!src) continue;
+      try {
+        const url = new URL(src, window.location.origin);
+        if (url.hostname.endsWith('.hdslb.com') && ['http:', 'https:'].includes(url.protocol)
+            && !url.username && !url.password && !url.port && !url.href.includes('"')) {
+          url.protocol = 'https:';
+          return url.href;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function scanBilibiliDOM() {
+    const username = extractUsername();
+    let found = 0;
+    for (const img of document.querySelectorAll('a[href*="/video/"] img')) {
+      const link = img.closest('a[href]');
+      const videoId = /^https?:\/\/www\.bilibili\.com\/(?:[a-z]{2}(?:-[a-zA-Z]{2})?\/)?video\/(BV[0-9A-Za-z]{10}|av[0-9]+)\/?(?:[?#]|$)/.exec(link?.href)?.[1];
+      const thumbnail = bilibiliImage(img);
+      if (!videoId || !thumbnail || accumulatedSeen.has(videoId)) continue;
+      const postUrl = 'https://www.bilibili.com/video/' + videoId;
+      accumulatedSeen.add(videoId);
+      accumulatedMedia.push({
+        id: videoId, media_type: 'Video', url: postUrl, thumbnail_url: thumbnail,
+        post_url: postUrl, platform: 'bilibili', username, content_type: 'video/mp4',
+        caption: link.title || img.alt || null,
+      });
+      found++;
+    }
+    return found;
+  }
+
+  function getBilibiliProfile(username) {
+    const name = document.querySelector('#h-name, .nickname, .upinfo-detail__name');
+    const avatar = document.querySelector('#h-avatar, .upinfo-avatar img');
+    return { username, display_name: name?.textContent.trim() || null, avatar_url: bilibiliImage(avatar) };
+  }
+
   // ===== Dispatcher =====
 
   function syncProfileContext() {
     const nextKey = platform && isProfilePage()
-      ? `${platform}:${platform === 'douyin' ? extractUsername() : extractUsername().toLowerCase()}` : null;
+      ? `${platform}:${['douyin', 'xiaohongshu'].includes(platform) ? extractUsername() : extractUsername().toLowerCase()}` : null;
     if (nextKey !== profileKey) {
       if (profileGeneration > 0 || nextKey === null) profileHasChanged = true;
       profileKey = nextKey;
@@ -1340,10 +1553,13 @@
       accumulatedMedia = [];
       douyinProfile = null;
       kuaishouProfile = null;
+      xiaohongshuProfile = null;
+      tiktokProfile = null;
       instagramProfile = null;
       accumulatedSeen.clear();
       twitterVideoCandidates.clear();
       tiktokVideoCandidates.clear();
+      tiktokPhotoCandidates.clear();
       tiktokResolutionTasks.clear();
       if (nextKey) requestPageScriptInjection();
     }
@@ -1358,6 +1574,7 @@
       case 'instagram': return scanInstagramDOM();
       case 'onlyfans': return scanOnlyFansDOM();
       case 'weibo': return scanWeiboDOM();
+      case 'bilibili': return scanBilibiliDOM();
       default:         return 0;
     }
   }
@@ -1374,12 +1591,25 @@
         return { ...kuaishouProfile, username: kuaishouProfile?.username || urlId,
           profile_id: urlId, display_name: kuaishouProfile?.display_name || null };
       }
+      case 'xiaohongshu': {
+        const urlId = extractUsername();
+        const name = document.querySelector('.user-name, .user-nickname .name, [class*="user-name"]');
+        const avatar = document.querySelector('.avatar-wrapper img, img.user-image');
+        return {
+          ...xiaohongshuProfile,
+          username: xiaohongshuProfile?.username || urlId,
+          profile_id: urlId,
+          display_name: xiaohongshuProfile?.display_name || name?.textContent?.trim() || null,
+          avatar_url: xiaohongshuProfile?.avatar_url || avatar?.src || null,
+        };
+      }
       case 'douyin': {
         const name = document.querySelector('[data-e2e="user-info"] h1, [data-e2e="user-info"] h2');
         return { ...douyinProfile, username: douyinProfile?.username || username,
           profile_id: username, display_name: douyinProfile?.display_name || name?.textContent?.trim() || null };
       }
       case 'weibo': return getWeiboProfile(username);
+      case 'bilibili': return getBilibiliProfile(username);
       default:         return { username };
     }
   }
@@ -1445,6 +1675,10 @@
     } else if (request.action === 'validatePreparedBlob') {
       sendResponse({ valid: preparedBlobUrls.has(request.url) });
     } else if (request.action === 'extractMedia') {
+      if (!platform) {
+        sendResponse({ error: t('unsupportedPlatform') });
+        return false;
+      }
       (async () => {
         try {
         scanDOM();
@@ -1463,10 +1697,15 @@
         });
         accumulatedMedia = deduped;
         sendResponse({
+          platform,
           media: platform === 'douyin'
             ? accumulatedMedia.map(item => ({ ...item, username: douyinProfile?.username || extractUsername(), display_name: getProfileInfo().display_name }))
             : platform === 'kuaishou'
             ? accumulatedMedia.map(item => ({ ...item, display_name: kuaishouProfile?.display_name || null }))
+            : platform === 'xiaohongshu'
+            ? accumulatedMedia.map(item => ({ ...item, username: xiaohongshuProfile?.username || extractUsername(), display_name: getProfileInfo().display_name }))
+            : platform === 'tiktok'
+            ? accumulatedMedia.map(item => ({ ...item, display_name: getProfileInfo().display_name || null }))
             : accumulatedMedia,
           username: extractUsername(),
           profileInfo: getProfileInfo(),
@@ -1477,7 +1716,10 @@
           sendResponse({ error: err.message || t('extractionFailed') });
         }
       })();
-    } else if (request.action === 'downloadTikTokBatch' || (platform === 'douyin' && request.action === 'downloadDouyinBatch') || (platform === 'kuaishou' && request.action === 'downloadKuaishouBatch')) {
+    } else if (request.action === 'downloadTikTokBatch'
+        || (platform === 'douyin' && request.action === 'downloadDouyinBatch')
+        || (platform === 'kuaishou' && request.action === 'downloadKuaishouBatch')
+        || (platform === 'xiaohongshu' && request.action === 'downloadXiaohongshuBatch')) {
       downloadTikTokBatch(Array.isArray(request.items) ? request.items : [])
         .then(sendResponse)
         .catch((err) => sendResponse({ success: false, error: err.message }));

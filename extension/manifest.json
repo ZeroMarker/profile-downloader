@@ -16,13 +16,18 @@
   "host_permissions": [
     "https://twitter.com/*",
     "https://x.com/*",
-    "https://www.tiktok.com/*",
+    "https://tiktok.com/*",
+    "https://*.tiktok.com/*",
     "https://instagram.com/*",
     "https://www.instagram.com/*",
     "https://*.instagram.com/*",
     "https://*.twimg.com/*",
     "https://*.cdninstagram.com/*",
     "https://*.tiktokcdn.com/*",
+    "https://*.tiktokcdn-us.com/*",
+    "https://*.tiktokv.com/*",
+    "https://*.muscdn.com/*",
+    "https://*.ibytedtos.com/*",
     "https://*.fbcdn.net/*",
     "https://onlyfans.com/*",
     "https://*.onlyfans.com/*",
@@ -40,7 +45,15 @@
     "https://*.kuaishou.com/*",
     "https://*.kwaicdn.com/*",
     "https://*.yximgs.com/*",
-    "https://*.kwimgs.com/*"
+    "https://*.kwimgs.com/*",
+    "https://space.bilibili.com/*",
+    "https://api.bilibili.com/*",
+    "https://*.bilivideo.com/*",
+    "https://*.bilivideo.cn/*",
+    "https://upos-hz-mirrorakam.akamaized.net/*",
+    "https://xiaohongshu.com/*",
+    "https://*.xiaohongshu.com/*",
+    "https://*.xhscdn.com/*"
   ],
   "action": {
     "default_popup": "popup.html",
@@ -72,6 +85,16 @@
         "id": "kuaishou_media_headers",
         "enabled": true,
         "path": "rules/kuaishou_media_headers.json"
+      },
+      {
+        "id": "bilibili_media_headers",
+        "enabled": true,
+        "path": "rules/bilibili_media_headers.json"
+      },
+      {
+        "id": "xiaohongshu_media_headers",
+        "enabled": true,
+        "path": "rules/xiaohongshu_media_headers.json"
       }
     ]
   },
@@ -122,10 +145,22 @@
     },
     {
       "matches": [
-        "https://www.tiktok.com/*"
+        "https://tiktok.com/*",
+        "https://*.tiktok.com/*"
       ],
       "js": [
         "tiktok_video_interceptor.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://xiaohongshu.com/*",
+        "https://*.xiaohongshu.com/*"
+      ],
+      "js": [
+        "xiaohongshu_media_interceptor.js"
       ],
       "run_at": "document_start",
       "world": "MAIN"
@@ -156,7 +191,8 @@
       "matches": [
         "https://twitter.com/*",
         "https://x.com/*",
-        "https://www.tiktok.com/*",
+        "https://tiktok.com/*",
+        "https://*.tiktok.com/*",
         "https://instagram.com/*",
         "https://www.instagram.com/*",
         "https://onlyfans.com/*",
@@ -167,7 +203,10 @@
         "https://douyin.com/*",
         "https://*.douyin.com/*",
         "https://kuaishou.com/*",
-        "https://*.kuaishou.com/*"
+        "https://*.kuaishou.com/*",
+        "https://space.bilibili.com/*",
+        "https://xiaohongshu.com/*",
+        "https://*.xiaohongshu.com/*"
       ],
       "js": [
         "content_script.js"
