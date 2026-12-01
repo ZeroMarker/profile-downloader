@@ -34,6 +34,7 @@
   let douyinProfile = null;
   let kuaishouProfile = null;
   let xiaohongshuProfile = null;
+  let weiboProfile = null;
   let tiktokProfile = null;
   let instagramProfile = null;
   let onlyFansResolutionRunning = false;
@@ -531,6 +532,9 @@
         let found = 0;
         (event.data.items || []).forEach((item) => {
           if (item.ownerId && /^\d+$/.test(username) && item.ownerId !== username) return;
+          if (item.ownerName && !weiboProfile?.display_name) {
+            weiboProfile = { username, display_name: item.ownerName };
+          }
           const postUrl = `https://weibo.com/${item.ownerId || username}/${item.postId}`;
           (item.media || []).forEach((media, index) => {
             const id = `wb_${media.id || `${item.postId}_${index}`}`;
@@ -1491,10 +1495,34 @@
     return found;
   }
 
+  function parseWeiboTitleDisplayName(title) {
+    const raw = String(title || '').trim();
+    if (!raw) return null;
+    const profileMatch = raw.match(/^@?(.+?)\s*的个人主页(?:\s*[-–—|]\s*微博)?$/);
+    if (profileMatch && profileMatch[1].trim()) return profileMatch[1].trim();
+    const weiboMatch = raw.match(/^@?(.+?)的微博(?:[_-]\s*微博|\s*[-–—|]\s*微博)?$/);
+    if (weiboMatch && weiboMatch[1].trim()) return weiboMatch[1].trim();
+    return null;
+  }
+
   function getWeiboProfile(username) {
     const info = { username };
-    const name = document.querySelector('main h1, main h2, [class*="ProfileHeader_name"]');
-    if (name) info.display_name = name.textContent.trim();
+    if (weiboProfile?.display_name) {
+      info.display_name = weiboProfile.display_name;
+    } else {
+      const nameCandidates = document.querySelectorAll('[class*="ProfileHeader_name"], main h1, main h2');
+      for (const el of nameCandidates) {
+        const text = el.textContent?.trim();
+        if (text) {
+          info.display_name = text;
+          break;
+        }
+      }
+      if (!info.display_name) {
+        const fromTitle = parseWeiboTitleDisplayName(document.title);
+        if (fromTitle) info.display_name = fromTitle;
+      }
+    }
     const avatar = document.querySelector('main [class*="avatar"] img, [class*="ProfileHeader"] img');
     if (avatar) info.avatar_url = resolveImageUrl(avatar);
     return info;
@@ -1554,6 +1582,7 @@
       douyinProfile = null;
       kuaishouProfile = null;
       xiaohongshuProfile = null;
+      weiboProfile = null;
       tiktokProfile = null;
       instagramProfile = null;
       accumulatedSeen.clear();

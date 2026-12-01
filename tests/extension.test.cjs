@@ -1378,3 +1378,65 @@ test('popup detects the platform from local HTML with a generic filename', async
   assert.equal(vm.runInContext('state.platform', context), 'instagram');
   assert.equal(elements.get('#platform-text').textContent, fakeI18n.getMessage('platformDetected', ['Instagram']));
 });
+
+test('Weibo CDN media is fetched in the service worker and rejects forbidden HTML responses', async () => {
+  const bg = backgroundHarness();
+  await flush();
+  const fetched = [];
+  bg.context.btoa = (s) => Buffer.from(s, 'binary').toString('base64');
+  bg.context.fetch = async (url) => {
+    fetched.push(url);
+    if (url.includes('forbidden')) {
+      return { ok: false, status: 403, headers: { get: () => 'text/html' } };
+    }
+    if (url.includes('html-body')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html; charset=utf-8' },
+        arrayBuffer: async () => new Uint8Array([60, 104, 116, 109, 108, 62]).buffer,
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'image/jpeg' },
+      arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer,
+    };
+  };
+
+  await bg.run(`downloadToPath('http://wx2.sinaimg.cn/large/test.jpg', 'ProfileDownloader/weibo/1/test.jpg', 0)`);
+  assert.deepEqual(fetched, ['https://wx2.sinaimg.cn/large/test.jpg']);
+  assert.equal(bg.started.length, 1);
+  assert.equal(bg.started[0].filename, 'ProfileDownloader/weibo/1/test.jpg');
+  assert.equal(bg.started[0].url, 'data:image/jpeg;base64,/9j/2Q==');
+
+  await assert.rejects(
+    () => bg.run(`downloadToPath('https://wx2.sinaimg.cn/large/forbidden.jpg', 'ProfileDownloader/weibo/1/forbidden.jpg', 0)`),
+    /HTTP 403/,
+  );
+  await assert.rejects(
+    () => bg.run(`downloadToPath('https://wx2.sinaimg.cn/large/html-body.jpg', 'ProfileDownloader/weibo/1/html.jpg', 0)`),
+    /invalid media \(text\/html\)/,
+  );
+  assert.equal(bg.started.length, 1);
+});
+
+test('Weibo reads display name from document.title when main headings are empty, and prefers intercepted ownerName', async () => {
+  const page = contentHarness('/u/5032694046', null, 'weibo.com', {
+    title: '@京香JULIA_Cmore 的个人主页',
+    querySelectorAll: (selector) => (
+      selector.includes('ProfileHeader_name') ? [{ textContent: '   ' }] : []
+    ),
+  });
+  let extracted = await page.extract();
+  assert.equal(extracted.profileInfo.display_name, '京香JULIA_Cmore');
+
+  page.document.title = '京香JULIA_Cmore的微博_微博';
+  extracted = await page.extract();
+  assert.equal(extracted.profileInfo.display_name, '京香JULIA_Cmore');
+
+  page.document.title = '微博 – 随时随地发现新鲜事';
+  extracted = await page.extract();
+  assert.equal(extracted.profileInfo.display_name, undefined);
+});

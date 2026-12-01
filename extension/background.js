@@ -405,6 +405,60 @@ function handleDownload(url, filename) {
   return downloadToPath(url, resolveDownloadPath(filename));
 }
 
+function isWeiboCdnUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(url.protocol)) return false;
+    const host = url.hostname.toLowerCase();
+    return host === 'sinaimg.cn' || host.endsWith('.sinaimg.cn')
+      || host === 'weibocdn.com' || host.endsWith('.weibocdn.com');
+  } catch (_) {
+    return false;
+  }
+}
+
+function bytesToBase64(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+  const chunks = [];
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(chunks.join(''));
+}
+
+/**
+ * Weibo's CDN rejects direct chrome.downloads requests without a Weibo Referer
+ * because declarativeNetRequest header rules do not modify browser downloads.
+ * Fetching in the service worker applies weibo_media_headers and avoids 403s.
+ */
+async function fetchWeiboMediaAsDataUrl(rawUrl) {
+  const url = new URL(rawUrl);
+  if (url.protocol === 'http:') url.protocol = 'https:';
+  const options = {
+    credentials: 'omit',
+    redirect: 'follow',
+  };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    options.signal = AbortSignal.timeout(60000);
+  }
+  const response = await fetch(url.href, options);
+  if (!response.ok) {
+    throw new Error(`Weibo media returned HTTP ${response.status}`);
+  }
+  const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (contentType && !contentType.startsWith('image/') && !contentType.startsWith('video/')
+      && contentType !== 'application/octet-stream') {
+    throw new Error(`Weibo returned invalid media (${contentType})`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.length === 0) {
+    throw new Error('Weibo returned empty media');
+  }
+  const mime = contentType || 'application/octet-stream';
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
 /**
  * Download a media file using the Chrome downloads API.
  * Includes basic retry logic for transient failures.
@@ -415,8 +469,9 @@ async function downloadToPath(url, fullPath, retries = 1) {
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
+      const downloadUrl = isWeiboCdnUrl(url) ? await fetchWeiboMediaAsDataUrl(url) : url;
       const downloadId = await chrome.downloads.download({
-        url,
+        url: downloadUrl,
         filename: fullPath,
         saveAs: false,
         // Same path means same media ID; never create "name (1).ext" copies.
