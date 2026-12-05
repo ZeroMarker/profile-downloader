@@ -90,12 +90,40 @@
     return items;
   }
 
+  function isJsonContentType(contentType) {
+    const ct = String(contentType || '').toLowerCase();
+    return ct.includes('json') || ct.includes('javascript');
+  }
+
+  function parsePayloads(body) {
+    if (body && typeof body === 'object') return [body];
+    if (typeof body !== 'string') return [];
+    const trimmed = body.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
+    if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return [];
+    try {
+      return [JSON.parse(trimmed)];
+    } catch (_) {}
+    const payloads = [];
+    for (const rawLine of trimmed.split('\n')) {
+      const line = rawLine.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
+      if (!line || (line[0] !== '{' && line[0] !== '[')) continue;
+      try {
+        payloads.push(JSON.parse(line));
+      } catch (_) {}
+    }
+    return payloads;
+  }
+
   function publishBody(body) {
     try {
-      const payload = typeof body === 'string' ? JSON.parse(body) : body;
-      rememberProfiles(payload);
+      const payloads = parsePayloads(body);
+      if (payloads.length === 0) return;
+      const items = [];
+      for (const payload of payloads) {
+        rememberProfiles(payload);
+        items.push(...extract(payload));
+      }
       publishProfiles();
-      const items = extract(payload);
       if (items.length > 0) window.postMessage({ source: 'profile-downloader', type: 'instagram-media', items }, '*');
     } catch (_) {}
   }
@@ -114,7 +142,7 @@
     window.fetch = async function (...args) {
       const response = await originalFetch.apply(this, args);
       try {
-        if ((response.headers.get('content-type') || '').includes('json')) response.clone().text().then(publishBody).catch(() => {});
+        if (isJsonContentType(response.headers.get('content-type'))) response.clone().text().then(publishBody).catch(() => {});
       } catch (_) {}
       return response;
     };
@@ -124,7 +152,11 @@
   XMLHttpRequest.prototype.send = function (...args) {
     this.addEventListener('load', function () {
       try {
-        if ((this.getResponseHeader('content-type') || '').includes('json')) publishBody(this.response);
+        const type = this.responseType;
+        if ((type === '' || type === 'text' || type === 'json')
+            && isJsonContentType(this.getResponseHeader('content-type'))) {
+          publishBody(this.response);
+        }
       } catch (_) {}
     }, { once: true });
     return originalSend.apply(this, args);

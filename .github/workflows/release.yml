@@ -10,6 +10,20 @@ on:
         description: "Existing release tag matching the extension version (e.g. v1.0.0)"
         required: true
         type: string
+      publish_to_cws:
+        description: "Upload and submit to Chrome Web Store (requires CWS secrets)"
+        required: false
+        default: true
+        type: boolean
+      cws_publish_type:
+        description: "Chrome Web Store publish mode"
+        required: false
+        default: DEFAULT_PUBLISH
+        type: choice
+        options:
+          - DEFAULT_PUBLISH
+          - STAGED_PUBLISH
+          - UPLOAD_ONLY
 
 permissions:
   contents: write
@@ -116,3 +130,51 @@ jobs:
               --generate-notes \
               --title "Profile Downloader $RELEASE_TAG"
           fi
+
+      - name: Upload packaged extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-package
+          path: dist/profile-downloader-${{ env.RELEASE_TAG }}.zip
+          retention-days: 7
+
+  publish_chrome_web_store:
+    name: Publish to Chrome Web Store
+    needs: release
+    if: ${{ github.event_name == 'push' || inputs.publish_to_cws }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID || vars.CWS_PUBLISHER_ID || '39304e79-4106-494c-9c5a-23bbcc498b6e' }}
+      CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID || vars.CWS_EXTENSION_ID || 'jpdiaigjgblmajgkjnpliddppepgacai' }}
+      CWS_PUBLISH_TYPE: ${{ inputs.cws_publish_type || 'DEFAULT_PUBLISH' }}
+      CWS_SERVICE_ACCOUNT_KEY: ${{ secrets.CWS_SERVICE_ACCOUNT_KEY }}
+      CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+      CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+      CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Configure Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download packaged extension artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-package
+          path: dist
+
+      - name: Upload and submit to Chrome Web Store
+        run: |
+          if [ -z "$CWS_SERVICE_ACCOUNT_KEY" ] && { [ -z "$CWS_CLIENT_ID" ] || [ -z "$CWS_CLIENT_SECRET" ] || [ -z "$CWS_REFRESH_TOKEN" ]; }; then
+            echo "Skipping Chrome Web Store publish: configure CWS_SERVICE_ACCOUNT_KEY (or CWS_CLIENT_ID + CWS_CLIENT_SECRET + CWS_REFRESH_TOKEN) in repository secrets."
+            exit 0
+          fi
+          node scripts/publish-cws.mjs "dist/profile-downloader-${RELEASE_TAG}.zip"

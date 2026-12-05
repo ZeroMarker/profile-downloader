@@ -481,8 +481,10 @@
           const postUrl = `https://www.instagram.com/${username}/${item.kind || 'p'}/${item.code}/`;
           accumulatedMedia = accumulatedMedia.filter((existing) => {
             try {
-              return new URL(existing.post_url).pathname !== new URL(postUrl).pathname
-                || existing.id.startsWith(`ig_${item.code}_`);
+              const pathname = new URL(existing.post_url).pathname;
+              const existingCode = pathname.match(/\/(?:p|reel)\/([^/?#]+)\/?$/i)?.[1];
+              const samePost = pathname === new URL(postUrl).pathname || existingCode === item.code;
+              return !samePost || existing.id.startsWith(`ig_${item.code}_`);
             } catch (_) {
               return true;
             }

@@ -717,6 +717,71 @@ test('Instagram interceptor publishes full_name from JSON responses', async () =
   assert.equal(posted.filter((message) => message.type === 'instagram-profile').length, 1);
 });
 
+test('Instagram interceptor captures videos from text/javascript GraphQL XHR responses', async () => {
+  const posted = [];
+  const loadListeners = [];
+  const payload = {
+    data: {
+      xdt_api__v1__feed__user_timeline_graphql_connection: {
+        edges: [
+          {
+            node: {
+              code: 'Ddq9kBigLF9',
+              product_type: 'clips',
+              user: { username: '28822_sz', full_name: '이하림' },
+              image_versions2: { candidates: [{ url: 'https://cdn.example.com/thumb.jpg' }] },
+              video_versions: [{ url: 'https://cdn.example.com/reel.mp4' }],
+            },
+          },
+          {
+            node: {
+              code: 'Df6IkeSFH43',
+              product_type: 'carousel_container',
+              user: { username: '28822_sz' },
+              carousel_media: [
+                { image_versions2: { candidates: [{ url: 'https://cdn.example.com/p1.jpg' }] } },
+                {
+                  image_versions2: { candidates: [{ url: 'https://cdn.example.com/v2_thumb.jpg' }] },
+                  video_versions: [{ url: 'https://cdn.example.com/v2.mp4' }],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  class FakeXHR {
+    constructor() {
+      this.responseType = '';
+      this.response = `for (;;);${JSON.stringify(payload)}\n{"extensions":{"is_final":true}}`;
+    }
+    addEventListener(type, fn) { if (type === 'load') loadListeners.push(fn.bind(this)); }
+    getResponseHeader(name) { return name.toLowerCase() === 'content-type' ? 'text/javascript; charset=utf-8' : null; }
+    send() { loadListeners.splice(0).forEach((fn) => fn()); }
+  }
+
+  const window = {
+    addEventListener() {},
+    postMessage(message) { posted.push(message); },
+  };
+  const context = vm.createContext({ window, console: quiet, XMLHttpRequest: FakeXHR });
+  vm.runInContext(source('instagram_media_interceptor.js'), context);
+  new context.XMLHttpRequest().send();
+
+  const mediaMsg = posted.find((message) => message.type === 'instagram-media');
+  assert.ok(mediaMsg, 'expected an instagram-media message from text/javascript XHR');
+  assert.equal(mediaMsg.items.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(mediaMsg.items[0].media)), [
+    { type: 'video', url: 'https://cdn.example.com/reel.mp4', thumbnail: 'https://cdn.example.com/thumb.jpg' },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(mediaMsg.items[1].media)), [
+    { type: 'image', url: 'https://cdn.example.com/p1.jpg', thumbnail: 'https://cdn.example.com/p1.jpg' },
+    { type: 'video', url: 'https://cdn.example.com/v2.mp4', thumbnail: 'https://cdn.example.com/v2_thumb.jpg' },
+  ]);
+});
+
 test('filenames do not repeat a media extension already present in the id', () => {
   const popup = vm.createContext({ console: quiet, document: { querySelector: () => null, addEventListener() {} } });
   vm.runInContext(source('popup.js'), popup);
