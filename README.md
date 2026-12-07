@@ -7,9 +7,9 @@
 
 ## 版本与商店状态
 
-2026-11-24 最后核对：线上商店版本为 **1.0.3**（已上架，商店显示上次更新日期 2026-11-17），与源码版本一致。扩展 ID 为 `jpdiaigjgblmajgkjnpliddppepgacai`。商店链接：<https://chromewebstore.google.com/detail/jpdiaigjgblmajgkjnpliddppepgacai>。
+2026-12-07 最后核对：线上商店版本为 **1.0.4**（已上架），与源码版本一致。扩展 ID 为 `jpdiaigjgblmajgkjnpliddppepgacai`。商店链接：<https://chromewebstore.google.com/detail/jpdiaigjgblmajgkjnpliddppepgacai>。
 
-1.0.3 包含“按视频 / 图片类型下载”、IG 昵称读取修复和用户名首尾下划线保留；webtop 中的本地安装已同步。版本记录、验证范围和上传包校验值见[商店提交记录](docs/chrome-web-store/submission-history.md)。
+1.0.4 修复了 Instagram GraphQL `text/javascript` 响应未被拦截导致无法识别视频的问题，新增小红书 / 哔哩哔哩 / 微博 CDN 代理抓取等改进，并接入 GitHub Actions → Chrome Web Store API v2 自动发布流程；webtop 中的本地安装已同步。版本记录、验证范围和上传包校验值见[商店提交记录](docs/chrome-web-store/submission-history.md)。
 
 ## 支持的平台
 
@@ -57,7 +57,7 @@ TikTok 下载期间请保持源标签页打开。关闭或刷新源页面会将�
 3. 开启右上角的「开发者模式」。
 4. 点击「加载已解压的扩展程序」，选择解压后的目录。
 
-> Chrome 应用商店线上版本为 **1.0.3**（2026-11-17 更新，包含按视频 / 图片类型下载、IG 昵称读取修复）。也可继续使用 GitHub Release 或源码安装。
+> Chrome 应用商店线上版本为 **1.0.4**（已上架，包含 Instagram 视频识别修复、小红书 / 哔哩哔哩支持及自动发布流程）。也可继续使用 GitHub Release 或源码安装。
 
 ### 从源码构建
 
@@ -132,11 +132,11 @@ git tag "v$release_version"
 git push origin "v$release_version"
 ```
 
-Release 工作流会执行质量检查、构建 WASM、打包扩展，并上传 ZIP 与 SHA-256 校验文件。
+Release 工作流会执行质量检查、构建 WASM、打包扩展、发布 GitHub Release（附带 ZIP 与 SHA-256 校验文件），并在配置了 Chrome Web Store 发布凭据（`CWS_SERVICE_ACCOUNT_KEY` 或 OAuth2 Secrets）时，通过 `scripts/publish-cws.mjs` 调用 Chrome Web Store API v2 自动上传并提交审核（默认 `DEFAULT_PUBLISH`，过审后自动发布）。
 
-也可以在 GitHub 的 **Actions → Release → Run workflow** 中输入已推送的标签（例如 `v1.0.0`）手动发布或重试。工作流会检出该标签，核对扩展版本，并排除 Chrome 生成的 `_metadata`。重试已有 Release 时会更新同名 ZIP 和校验文件。
+也可以在 GitHub 的 **Actions → Release → Run workflow** 中输入已推送的标签（例如 `v1.0.4`）手动发布或重试，并可选择是否推送到 Chrome Web Store 以及发布模式（`DEFAULT_PUBLISH` / `STAGED_PUBLISH` / `UPLOAD_ONLY`）。工作流会检出该标签，核对扩展版本，并排除 Chrome 生成的 `_metadata`。重试已有 Release 时会更新同名 ZIP 和校验文件。
 
-GitHub Release 与 Chrome 应用商店是独立流程。1.0.2 使用本地构建 ZIP 上传但未创建标签；1.0.3 已创建 `v1.0.3` 标签和 GitHub Release，并已上传商店、通过审核后上架。不要用其中一个状态替代另一个记录。
+从 `1.0.4` 起，GitHub Release 与 Chrome 应用商店上传提审已在 `Release` 工作流中联动完成；未配置商店凭据时会自动跳过商店步骤，不影响 GitHub Release。
 
 ## 贡献
 
