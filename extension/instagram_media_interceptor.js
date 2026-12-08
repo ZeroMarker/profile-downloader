@@ -69,6 +69,33 @@
     };
   }
 
+  function urlExpirationSec(rawUrl) {
+    const match = String(rawUrl || '').match(/[?&]oe=([0-9a-f]+)(?:&|$)/i);
+    if (!match) return null;
+    const sec = parseInt(match[1], 16);
+    return Number.isFinite(sec) ? sec : null;
+  }
+
+  function itemMinExpirationSec(item) {
+    let min = null;
+    for (const media of (item?.media || [])) {
+      const exp = urlExpirationSec(media?.url);
+      if (exp !== null && (min === null || exp < min)) min = exp;
+    }
+    return min;
+  }
+
+  function shouldReplacePublished(existing, next) {
+    if (!existing) return true;
+    const oldUrls = existing.media.map((media) => media.url).join('|');
+    const newUrls = next.media.map((media) => media.url).join('|');
+    if (oldUrls === newUrls) return false;
+    const oldExp = itemMinExpirationSec(existing);
+    const newExp = itemMinExpirationSec(next);
+    if (oldExp !== null && newExp !== null && newExp < oldExp) return false;
+    return true;
+  }
+
   function extract(payload) {
     const items = [];
     const visited = new Set();
@@ -77,9 +104,8 @@
       visited.add(value);
       const item = normalize(value);
       if (item) {
-        const key = item.code + '|' + item.media.map((media) => media.url).join('|');
-        if (!published.has(key)) {
-          published.set(key, item);
+        if (shouldReplacePublished(published.get(item.code), item)) {
+          published.set(item.code, item);
           items.push(item);
         }
         return;

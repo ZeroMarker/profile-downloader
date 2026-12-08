@@ -300,7 +300,7 @@ function backgroundHarness(stored, history = {}, existingDownloads = []) {
           if (query.id != null) return downloads.has(query.id) ? [downloads.get(query.id)] : [];
           return [...existingDownloads, ...downloads.values()].filter((d) => !query.state || d.state === query.state);
         },
-        onChanged: { addListener() {} },
+        onChanged: { addListener(fn) { callbacks.changed = fn; } },
       },
     },
   });
@@ -780,6 +780,110 @@ test('Instagram interceptor captures videos from text/javascript GraphQL XHR res
     { type: 'image', url: 'https://cdn.example.com/p1.jpg', thumbnail: 'https://cdn.example.com/p1.jpg' },
     { type: 'video', url: 'https://cdn.example.com/v2.mp4', thumbnail: 'https://cdn.example.com/v2_thumb.jpg' },
   ]);
+});
+
+test('Instagram interceptor replaces cached post URLs with newer oe signatures and ignores older ones', async () => {
+  const posted = [];
+  let messageListener;
+  const makeResponse = (oe) => ({
+    headers: { get: () => 'application/json' },
+    clone() {
+      return {
+        text: async () => JSON.stringify({
+          data: {
+            node: {
+              code: 'Dblo5wDyWDG',
+              product_type: 'clips',
+              user: { username: 'gopa_nuna' },
+              image_versions2: { candidates: [{ url: `https://scontent.cdninstagram.com/thumb.jpg?oe=${oe}` }] },
+              video_versions: [{ url: `https://scontent.cdninstagram.com/v.mp4?oe=${oe}` }],
+            },
+          },
+        }),
+      };
+    },
+  });
+  let nextOe = '60000000';
+  const window = {
+    addEventListener(type, fn) { if (type === 'message') messageListener = fn; },
+    postMessage(message) { posted.push(message); },
+    async fetch() { return makeResponse(nextOe); },
+  };
+  const context = vm.createContext({ window, console: quiet, XMLHttpRequest: class { send() {} } });
+  vm.runInContext(source('instagram_media_interceptor.js'), context);
+
+  await window.fetch('https://www.instagram.com/graphql/query');
+  await flush();
+  nextOe = '70000000';
+  await window.fetch('https://www.instagram.com/graphql/query');
+  await flush();
+  nextOe = '50000000';
+  await window.fetch('https://www.instagram.com/graphql/query');
+  await flush();
+
+  posted.length = 0;
+  messageListener({ source: window, data: { source: 'profile-downloader', type: 'instagram-media-request' } });
+  const replayed = posted.find((m) => m.type === 'instagram-media');
+  assert.ok(replayed);
+  assert.equal(replayed.items.length, 1);
+  assert.equal(replayed.items[0].media[0].url, 'https://scontent.cdninstagram.com/v.mp4?oe=70000000');
+});
+
+test('Instagram content script updates cached media URLs when a fresher signature arrives', async () => {
+  const callbacks = {};
+  const location = { hostname: 'www.instagram.com', origin: 'https://www.instagram.com', protocol: 'https:', pathname: '/gopa_nuna', href: 'https://www.instagram.com/gopa_nuna' };
+  const win = { location, addEventListener(name, fn) { callbacks[name] = fn; }, postMessage() {} };
+  const context = vm.createContext({
+    URL, console: quiet, setTimeout, clearTimeout,
+    performance: { getEntriesByType: () => [] },
+    document: { title: 'Instagram', documentElement: { innerHTML: '' }, body: {}, querySelector: () => null, querySelectorAll: () => [] },
+    window: win,
+    MutationObserver: class { observe() {} disconnect() {} },
+    chrome: { runtime: { sendMessage() {}, onMessage: { addListener(fn) { callbacks.chrome = fn; } } } },
+  });
+  vm.runInContext(source('content_script.js'), context);
+  const push = (oe) => callbacks.message({
+    source: win,
+    data: {
+      source: 'profile-downloader',
+      type: 'instagram-media',
+      items: [{
+        code: 'Dblo5wDyWDG',
+        ownerUsername: 'gopa_nuna',
+        kind: 'reel',
+        media: [{ type: 'video', url: `https://scontent.cdninstagram.com/v.mp4?oe=${oe}`, thumbnail: 'https://scontent.cdninstagram.com/t.jpg' }],
+      }],
+    },
+  });
+  push('60000000');
+  push('70000000');
+  push('50000000');
+  const result = await new Promise((resolve) => callbacks.chrome({ action: 'extractMedia', platform: 'instagram' }, {}, resolve));
+  assert.equal(result.media.length, 1);
+  assert.equal(result.media[0].url, 'https://scontent.cdninstagram.com/v.mp4?oe=70000000');
+});
+
+test('background rejects expired Instagram CDN URLs and reports SERVER_FORBIDDEN as expired', async () => {
+  const bg = backgroundHarness();
+  const expiredUrl = 'https://scontent-sin11-2.cdninstagram.com/o1/v/t2/f2/m86/v.mp4?oe=60000000';
+  const freshUrl = 'https://scontent-sin11-2.cdninstagram.com/o1/v/t2/f2/m86/v2.mp4?oe=ffffffff';
+  bg.context.items = [
+    { id: 'ig_expired_0', url: expiredUrl, filename: 'instagram/gopa_nuna/ig_expired_0.mp4' },
+    { id: 'ig_fresh_0', url: freshUrl, filename: 'instagram/gopa_nuna/ig_fresh_0.mp4' },
+  ];
+  const result = await bg.run('enqueueDownloadBatch(items)');
+  assert.equal(result.queued, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.errors[0].error, fakeI18n.getMessage('instagramUrlExpired'));
+  let status = await bg.run('getDownloadQueueStatus()');
+  assert.equal(status.lastError, fakeI18n.getMessage('instagramUrlExpired'));
+
+  // Simulate Chrome returning SERVER_FORBIDDEN for an Instagram CDN download mid-flight.
+  bg.run('downloadQueueState.lastError = null');
+  bg.callbacks.changed({ id: 1, error: { current: 'SERVER_FORBIDDEN' } });
+  await flush();
+  status = await bg.run('getDownloadQueueStatus()');
+  assert.equal(status.lastError, fakeI18n.getMessage('instagramUrlExpired'));
 });
 
 test('filenames do not repeat a media extension already present in the id', () => {

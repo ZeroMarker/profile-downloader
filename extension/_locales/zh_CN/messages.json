@@ -315,6 +315,9 @@
   "incompleteXVideo": {
     "message": "检测到不完整的 X 视频流，请刷新页面后重新扫描"
   },
+  "instagramUrlExpired": {
+    "message": "Instagram 媒体链接已过期，请刷新主页并重新扫描后再下载"
+  },
   "mediaDownloadFailed": {
     "message": "媒体下载失败"
   },

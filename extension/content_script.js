@@ -491,9 +491,21 @@
           });
           (item.media || []).forEach((media, index) => {
             const id = `ig_${item.code}_${index}`;
-            if (!media.url || accumulatedSeen.has(id)) return;
+            if (!media.url) return;
+            const entry = { id, media_type: media.type === 'video' ? 'Video' : 'Image', url: media.url, thumbnail_url: media.thumbnail || (media.type === 'image' ? media.url : null), post_url: postUrl, platform: 'instagram', username, caption: item.caption || null, content_type: media.type === 'video' ? 'video/mp4' : 'image/jpeg' };
+            if (accumulatedSeen.has(id)) {
+              const existing = accumulatedMedia.find((m) => m.id === id);
+              if (existing && existing.url !== media.url) {
+                const oldExp = instagramUrlExpirySec(existing.url);
+                const newExp = instagramUrlExpirySec(media.url);
+                if (oldExp === null || newExp === null || newExp >= oldExp) {
+                  Object.assign(existing, entry);
+                }
+              }
+              return;
+            }
             accumulatedSeen.add(id);
-            accumulatedMedia.push({ id, media_type: media.type === 'video' ? 'Video' : 'Image', url: media.url, thumbnail_url: media.thumbnail || (media.type === 'image' ? media.url : null), post_url: postUrl, platform: 'instagram', username, caption: item.caption || null, content_type: media.type === 'video' ? 'video/mp4' : 'image/jpeg' });
+            accumulatedMedia.push(entry);
             found++;
           });
         });
@@ -1111,6 +1123,13 @@
   }
 
   // ===== Instagram =====
+
+  function instagramUrlExpirySec(rawUrl) {
+    const match = String(rawUrl || '').match(/[?&]oe=([0-9a-f]+)(?:&|$)/i);
+    if (!match) return null;
+    const sec = parseInt(match[1], 16);
+    return Number.isFinite(sec) ? sec : null;
+  }
 
   function isInstagramItemFromProfile(item, username) {
     const owner = item?.user?.username

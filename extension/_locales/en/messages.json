@@ -315,6 +315,9 @@
   "incompleteXVideo": {
     "message": "Incomplete X video stream detected; refresh the page and scan again"
   },
+  "instagramUrlExpired": {
+    "message": "Instagram media link expired; refresh the profile page and scan again"
+  },
   "mediaDownloadFailed": {
     "message": "Media download failed"
   },

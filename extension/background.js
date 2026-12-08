@@ -541,9 +541,12 @@ async function enqueueDownloadBatchNow(items, sourceTabId, sourceDocumentId) {
   if (!downloadQueueState.pending.length && !Object.keys(downloadQueueState.active).length && accepted.length) {
     downloadQueueState.lastError = null;
   }
+  if (errors.length > 0) {
+    downloadQueueState.lastError = errors[0].error;
+  }
   downloadQueueState.pending.push(...accepted);
   if (accepted.length) pendingDirty = true;
-  await Promise.all([accepted.length ? persistDownloadQueue() : null, checker.save()]);
+  await Promise.all([accepted.length || errors.length ? persistDownloadQueue() : null, checker.save()]);
   pumpDownloadQueue();
 
   return {
@@ -688,9 +691,9 @@ async function pumpDownloadQueue() {
         const downloadId = await downloadToPath(url, item.path);
         downloadQueueState.active[String(downloadId)] = item;
         if (earlySettled.has(downloadId)) {
-          const failed = earlySettled.get(downloadId);
+          const settled = earlySettled.get(downloadId);
           earlySettled.delete(downloadId);
-          settleQueuedDownload(downloadId, failed);
+          settleQueuedDownload(downloadId, settled.failed, { error: settled.error });
         }
       } catch (err) {
         downloadQueueState.failed++;
@@ -712,18 +715,24 @@ async function pumpDownloadQueue() {
   }
 }
 
-async function settleQueuedDownload(downloadId, failed, { rememberEarly = true } = {}) {
+async function settleQueuedDownload(downloadId, failed, { rememberEarly = true, error = null } = {}) {
   await downloadQueueLoaded;
   const key = String(downloadId);
   if (!downloadQueueState.active[key]) {
-    if (rememberEarly && queuePumpRunning) earlySettled.set(Number(downloadId), failed);
+    if (rememberEarly && queuePumpRunning) earlySettled.set(Number(downloadId), { failed, error });
     return;
   }
 
   const item = downloadQueueState.active[key];
   delete downloadQueueState.active[key];
-  if (failed) downloadQueueState.failed++;
-  else downloadQueueState.completed++;
+  if (failed) {
+    downloadQueueState.failed++;
+    if (error === 'SERVER_FORBIDDEN' && isInstagramCdnUrl(item.url)) {
+      downloadQueueState.lastError = t('instagramUrlExpired');
+    }
+  } else {
+    downloadQueueState.completed++;
+  }
   await persistDownloadQueue();
   if (!failed) await recordCompletedDownload(item, downloadId);
   pumpDownloadQueue();
@@ -742,6 +751,30 @@ async function reconcileActiveDownloads() {
   pumpDownloadQueue();
 }
 
+function isInstagramCdnUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(url.protocol)) return false;
+    const host = url.hostname.toLowerCase();
+    return host === 'cdninstagram.com' || host.endsWith('.cdninstagram.com')
+      || host === 'fbcdn.net' || host.endsWith('.fbcdn.net');
+  } catch (_) {
+    return false;
+  }
+}
+
+function isExpiredInstagramCdnUrl(rawUrl, nowMs = Date.now()) {
+  if (!isInstagramCdnUrl(rawUrl)) return false;
+  try {
+    const oe = new URL(rawUrl).searchParams.get('oe');
+    if (!oe || !/^[0-9a-f]+$/i.test(oe)) return false;
+    const expMs = parseInt(oe, 16) * 1000;
+    return Number.isFinite(expMs) && expMs <= nowMs;
+  } catch (_) {
+    return false;
+  }
+}
+
 function validateDownloadUrl(rawUrl) {
   let url;
   try {
@@ -752,6 +785,10 @@ function validateDownloadUrl(rawUrl) {
 
   if (isTikTokWebEndpoint(url.href)) {
     throw new Error(t('tiktokWebEndpoint'));
+  }
+
+  if (isExpiredInstagramCdnUrl(url.href)) {
+    throw new Error(t('instagramUrlExpired'));
   }
 
   if (url.hostname !== 'video.twimg.com') return;
@@ -787,7 +824,7 @@ chrome.downloads.onChanged.addListener((delta) => {
   }
   if (delta.error?.current) {
     console.error(`[ProfileDownloader] Download failed (${delta.id}): ${delta.error.current}`);
-    settleQueuedDownload(delta.id, true);
+    settleQueuedDownload(delta.id, true, { error: delta.error.current });
   }
 });
 
